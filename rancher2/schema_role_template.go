@@ -83,7 +83,6 @@ func roleTemplateFields() map[string]*schema.Schema {
 		"rules": {
 			Type:        schema.TypeList,
 			Optional:    true,
-			Computed:    true,
 			Description: "Role template policy rules",
 			Elem: &schema.Resource{
 				Schema: policyRuleFields(),
