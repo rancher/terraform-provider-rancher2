@@ -1078,16 +1078,13 @@ describe("setup-release-branch.js", () => {
           "Expected no fetch of non-existent release branch when GITHUB_ACTIONS !== 'true' and branch not on origin",
         );
 
-        const localCheckoutCall = localGitCalls.find(
-          (call) =>
-            call[0] === "checkout" &&
-            call[1] === "-B" &&
-            call[2] === "chore/setup-release-v16",
+        const localCheckoutCall = localGitCalls.some(
+          (call) => call[0] === "checkout"
         );
         assert.strictEqual(
-          localCheckoutCall[3],
-          "origin/main",
-          "Expected checkout baseRef to fall back to origin/main when branch was not pushed to origin",
+          localCheckoutCall,
+          false,
+          "Expected no git checkout calls when GITHUB_ACTIONS !== 'true'",
         );
 
         // 2. CI environment (GITHUB_ACTIONS === "true")
