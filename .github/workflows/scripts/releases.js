@@ -782,6 +782,7 @@ export async function runTrackingIssue({
             core.warning(
               `Could not fetch existing comments for issue #${issueNumber}: ${commErr.message}`,
             );
+            throw commErr;
           }
 
           const hasLinkComment = (existingComments || []).some((c) =>

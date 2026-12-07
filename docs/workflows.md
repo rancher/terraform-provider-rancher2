@@ -635,7 +635,7 @@ Below is the technical reference for each workflow residing in `.github/workflow
 #### `e2e.yml`
 
 - **Goal**: Run live acceptance tests on AWS infrastructure.
-- **Triggers**: `workflow_dispatch`.
+- **Triggers**: `pull_request` (`opened`, `synchronize`, `reopened`), `merge_group` (on `release/v*`), `workflow_call`, `workflow_dispatch`.
 - **Permissions**: `contents: read`.
 - **Script**: `.github/workflows/scripts/e2e.js`, `run_tests.sh`.
 
@@ -721,7 +721,7 @@ All tracking and backport issues are tracked on [**Rancher2 Terraform Project**]
 
 ### 6.2 Security & Authentication Model
 
-1. **Zero Root Permissions**: Every workflow declares `permissions: {}` at root level. Jobs declare only minimal required read/write scopes.
+1. **Zero Root Permissions**: Every workflow (with the exception of `fossa.yml` due to external requirements) declares `permissions: {}` at root level. Jobs declare only minimal required read/write scopes.
 2. **HashiCorp Vault OIDC Exchange**: Privileged operations exchange GitHub OIDC tokens for short-lived Vault access tokens via `rancher-eio/read-vault-secrets`:
    - `github/token/rancher--terraform-provider-rancher2--pull_requests--write`: Auto-merging, pushing cherry-pick branches, opening backport PRs, tagging RCs.
    - `github/token/rancher--terraform-provider-rancher2--issues--write`: Creating issues, managing milestones, mutating issue project fields.

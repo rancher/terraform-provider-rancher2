@@ -15,7 +15,7 @@ export function buildWorkflowStubs(
   const repo = (
     typeof repository === "string"
       ? repository
-      : proc?.env?.GITHUB_REPOSITORY || "rancher/terraform-provider-rancher2"
+      : (proc && proc.env && proc.env.GITHUB_REPOSITORY) || "rancher/terraform-provider-rancher2"
   ).trim();
   return {
     ".github/workflows/pull_request.yaml": `name: Pull Request
@@ -480,11 +480,18 @@ export async function runSetupReleaseBranch({
     branchExistsOnOrigin || proc?.env?.GITHUB_ACTIONS === "true"
       ? `origin/${parsed.branch}`
       : "origin/main";
-  core?.info?.(
-    `Checking out setup branch '${choreBranch}' based on '${baseRef}'...`,
-  );
-  await git(["checkout", "-B", choreBranch, baseRef]);
-  await git(["reset", "--hard", baseRef]);
+
+  if (proc?.env?.GITHUB_ACTIONS === "true") {
+    core?.info?.(
+      `Checking out setup branch '${choreBranch}' based on '${baseRef}'...`,
+    );
+    await git(["checkout", "-B", choreBranch, baseRef]);
+    await git(["reset", "--hard", baseRef]);
+  } else {
+    core?.info?.(
+      `[Local Mode] Skipping git checkout, reset, add, and commit operations to protect local worktree.`,
+    );
+  }
 
   // 1. Configure .release-please-manifest.json
   const manifestPath = path.join(rootDir, ".release-please-manifest.json");
@@ -613,43 +620,44 @@ export async function runSetupReleaseBranch({
   await fs.writeFile(releaseMdPath, `${parsed.branch}\n`, "utf8");
 
   // 5. Git add and commit
-  await git([
-    "add",
-    "-A",
-    ".github/workflows",
-    "release-please-config.json",
-    ".release-please-manifest.json",
-    "rancher2/release.md",
-  ]);
+  let hasChanges = false;
+  
+  if (proc?.env?.GITHUB_ACTIONS === "true") {
+    await git([
+      "add",
+      "-A",
+      ".github/workflows",
+      "release-please-config.json",
+      ".release-please-manifest.json",
+      "rancher2/release.md",
+    ]);
 
-  const diffResult = await git(["diff", "--cached", "--name-only"]);
-  const hasChanges = Boolean(
-    diffResult?.stdout && diffResult.stdout.trim().length > 0,
-  );
+    const diffResult = await git(["diff", "--cached", "--name-only"]);
+    hasChanges = Boolean(
+      diffResult?.stdout && diffResult.stdout.trim().length > 0,
+    );
+  } else {
+    core?.info?.(`[Local Mode] Skipping git add and git diff --cached. Continuing to report choreBranchPushed as false.`);
+  }
 
   let choreBranchPushed = hasChanges;
   const prAction = branchExistsOnOrigin ? "update" : "initialize";
 
-  if (hasChanges) {
+  if (hasChanges && proc?.env?.GITHUB_ACTIONS === "true") {
     core?.info?.(`Committing and pushing changes to '${choreBranch}'...`);
     await git([
       "commit",
       "-m",
       `fix(${parsed.branch}): ${prAction} release branch configuration`,
     ]);
-    if (proc?.env?.GITHUB_ACTIONS === "true") {
-      await git(["push", "-u", "origin", choreBranch, "--force"]);
-      choreBranchPushed = true;
-    } else {
-      core?.info?.(
-        "Local environment detected: skipping push and PR creation.",
-      );
-      choreBranchPushed = false;
-    }
-  } else {
+    await git(["push", "-u", "origin", choreBranch, "--force"]);
+    choreBranchPushed = true;
+  } else if (!hasChanges && proc?.env?.GITHUB_ACTIONS === "true") {
     core?.info?.(
       `No file modifications needed; setup files already match target configuration.`,
     );
+    choreBranchPushed = false;
+  } else {
     choreBranchPushed = false;
   }
 
