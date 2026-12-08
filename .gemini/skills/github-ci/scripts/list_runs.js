@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { getCurrentBranch, getOctokit, getRepoDetails } from "./auth.js";
+import { isMainModule } from "./utils.js";
 import { parseRunArgs } from "./find_failed_runs.js";
 
 /**
@@ -115,9 +116,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

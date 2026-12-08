@@ -1,5 +1,6 @@
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
+import { getRepoRoot } from "./utils.js";
 
 const execAsync = promisify(exec);
 
@@ -13,6 +14,7 @@ const execAsync = promisify(exec);
  * @param {Function} [options.execFn=null] - Custom exec function for dependency injection in testing
  * @param {Array<string>} [options.commands] - Test and linter commands to run
  * @param {string} [options.fixerCommand] - Fixer command to run when fix is true
+ * @param {string} [options.cwd] - Working directory for commands (default: repository root)
  * @returns {Promise<{success: boolean, stdout: string, stderr: string}>}
  */
 export async function runQAPipeline({
@@ -23,13 +25,17 @@ export async function runQAPipeline({
     "node .gemini/skills/code-validation/scripts/test.js all",
   ],
   fixerCommand = "node .gemini/skills/code-validation/scripts/lint.js all --fix",
+  cwd = null,
 } = {}) {
   const runner = execFn || execAsync;
+  // Commands use repo-relative paths, so always run them from the repository root.
+  const repoRoot = cwd || (await getRepoRoot());
 
   let fixResult = null;
   if (fix) {
     try {
       const { stdout, stderr } = await runner(fixerCommand, {
+        cwd: repoRoot,
         maxBuffer: 10 * 1024 * 1024,
         timeout: 600000,
       });
@@ -53,6 +59,7 @@ export async function runQAPipeline({
     commands.map(async (cmd) => {
       try {
         const { stdout, stderr } = await runner(cmd, {
+          cwd: repoRoot,
           maxBuffer: 10 * 1024 * 1024,
           timeout: 600000, // 10 minutes timeout
         });

@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { getRepoRoot, runCommand } from "./utils.js";
+import {
+  getRepoRoot,
+  isMainModule,
+  makeTargetExists,
+  runCommand,
+} from "./utils.js";
 
 export const SUPPORTED_MODES = [
   "unit",
@@ -11,6 +15,7 @@ export const SUPPORTED_MODES = [
   "acc-relay",
   "workflow-scripts",
   "agent-scripts",
+  "release-scripts",
   "all",
 ];
 
@@ -20,6 +25,38 @@ export const MODE_TO_MAKE_TARGET = {
   acc: "acc",
   "acc-relay": "testaccrelay",
   all: "test-all",
+};
+
+/**
+ * Make targets tried, in order, when a mode's primary target is not defined by the host makefile.
+ * Downstream repositories commonly expose `test`/`testacc` instead of `unit`/`acc`.
+ */
+export const MAKE_TARGET_FALLBACKS = {
+  unit: ["test"],
+  compile: ["build"],
+  acc: ["testacc"],
+  "acc-relay": ["acc", "testacc"],
+};
+
+/**
+ * Directories (relative to the repo root) searched recursively for each Node script suite.
+ * Workflow tests may live directly in `.github/workflows/scripts/` or under its `tests/` subdirectory.
+ */
+export const SCRIPT_SUITE_DIRS = {
+  "agent-scripts": [
+    ".gemini/orchestrator",
+    "agent-scripts",
+    ".gemini/hooks",
+    ".gemini/skills",
+  ],
+  "workflow-scripts": [".github/workflows/scripts"],
+  "release-scripts": ["scripts"],
+};
+
+const SCRIPT_SUITE_LABELS = {
+  "agent-scripts": "agent script",
+  "workflow-scripts": "workflow script",
+  "release-scripts": "release script",
 };
 
 /**
@@ -70,9 +107,11 @@ Modes:
   compile           Run compile check on provider and tests (executes 'make compile')
   acc               Run acceptance tests (executes 'make acc')
   acc-relay         Run AWS Test Relay acceptance tests (executes 'make testaccrelay')
-  workflow-scripts  Run workflow script unit tests via Node test runner
+  workflow-scripts  Run workflow script unit tests (.github/workflows/scripts/**) via Node test runner
   agent-scripts     Run agent script unit tests via Node test runner
-  all               Run full test suite across all languages (executes 'make test-all')
+  release-scripts   Run release automation script unit tests (scripts/**) via Node test runner
+  all               Run the full suite: 'make test-all' when defined, otherwise unit tests
+                    plus every Node script suite that has test files
 
 Options:
   -m, --mode        Explicitly specify test mode
@@ -140,91 +179,139 @@ export async function runTest({
   stdio = "inherit",
   commandRunner = runCommand,
 } = {}) {
-  const repoRoot = await getRepoRoot();
-  const workingDir = cwd || repoRoot;
+  const repoRoot = cwd || (await getRepoRoot());
+  const workingDir = repoRoot;
 
-  if (mode === "agent-scripts") {
-    const candidateDirs = [
-      path.join(repoRoot, ".gemini/orchestrator"),
-      path.join(repoRoot, "agent-scripts"),
-      path.join(repoRoot, ".gemini/hooks"),
-      path.join(repoRoot, ".gemini/skills"),
-    ];
-    const testFiles = [];
-    for (const dir of candidateDirs) {
-      const files = await findTestFiles(dir);
-      testFiles.push(...files);
-    }
-    if (testFiles.length === 0) {
-      return {
-        success: false,
-        code: 1,
-        stdout: "",
-        stderr: "No agent script test files found",
-        mode,
-      };
-    }
-    const result = await commandRunner(
-      process.execPath,
-      ["--test", ...testFiles],
-      { cwd: workingDir, stdio },
-    );
-    return { ...result, mode };
-  }
-
-  if (mode === "workflow-scripts") {
-    const workflowTestDir = path.join(
+  if (SCRIPT_SUITE_DIRS[mode]) {
+    const result = await runScriptSuite(mode, {
       repoRoot,
-      ".github/workflows/scripts/tests",
-    );
-    const testFiles = await findTestFiles(workflowTestDir);
-    if (testFiles.length === 0) {
-      return {
-        success: false,
-        code: 1,
-        stdout: "",
-        stderr: "No workflow script test files found",
-        mode,
-      };
-    }
-    const result = await commandRunner(
-      process.execPath,
-      ["--test", ...testFiles],
-      { cwd: workingDir, stdio },
-    );
+      stdio,
+      commandRunner,
+    });
     return { ...result, mode };
   }
 
-  const makeTarget = MODE_TO_MAKE_TARGET[mode] || mode;
-  let result = await commandRunner("make", [makeTarget], {
+  if (mode === "all") {
+    if (
+      await makeTargetExists("test-all", { cwd: workingDir, commandRunner })
+    ) {
+      const result = await commandRunner("make", ["test-all"], {
+        cwd: workingDir,
+        stdio,
+      });
+      return { ...result, mode };
+    }
+    return {
+      ...(await runComposite({ repoRoot, stdio, commandRunner })),
+      mode,
+    };
+  }
+
+  const result = await runMakeMode(mode, {
     cwd: workingDir,
     stdio,
+    commandRunner,
   });
+  return { ...result, mode };
+}
 
-  // Graceful fallback to core C1 targets if extended target is not defined in host Makefile
+/**
+ * Collects the test files for a Node script suite.
+ * @param {string} suite - One of the SCRIPT_SUITE_DIRS keys
+ * @param {string} repoRoot
+ * @returns {Promise<Array<string>>}
+ */
+export async function findSuiteTestFiles(suite, repoRoot) {
+  const files = [];
+  for (const rel of SCRIPT_SUITE_DIRS[suite] || []) {
+    files.push(...(await findTestFiles(path.join(repoRoot, rel))));
+  }
+  return [...new Set(files)];
+}
+
+async function runScriptSuite(suite, { repoRoot, stdio, commandRunner }) {
+  const testFiles = await findSuiteTestFiles(suite, repoRoot);
+  if (testFiles.length === 0) {
+    return {
+      success: false,
+      code: 1,
+      stdout: "",
+      stderr: `No ${SCRIPT_SUITE_LABELS[suite]} test files found`,
+    };
+  }
+  return commandRunner(process.execPath, ["--test", ...testFiles], {
+    cwd: repoRoot,
+    stdio,
+  });
+}
+
+/**
+ * Runs a make-backed mode, falling back to conventional alternatives (see MAKE_TARGET_FALLBACKS)
+ * when the primary target is not defined.
+ */
+async function runMakeMode(mode, { cwd, stdio, commandRunner }) {
+  const primary = MODE_TO_MAKE_TARGET[mode] || mode;
+  for (const target of [primary, ...(MAKE_TARGET_FALLBACKS[mode] || [])]) {
+    if (await makeTargetExists(target, { cwd, commandRunner })) {
+      return commandRunner("make", [target], { cwd, stdio });
+    }
+  }
+  // Nothing matched: run the primary target so make reports the missing rule.
+  return commandRunner("make", [primary], { cwd, stdio });
+}
+
+/**
+ * Runs unit tests plus every Node script suite that has test files, for repositories
+ * without a `test-all` target. Every step runs even if an earlier one fails.
+ */
+async function runComposite({ repoRoot, stdio, commandRunner }) {
+  const steps = [];
   if (
-    !result.success &&
-    typeof result.stderr === "string" &&
-    result.stderr.includes("No rule to make target")
+    (await makeTargetExists("unit", { cwd: repoRoot, commandRunner })) ||
+    (await makeTargetExists("test", { cwd: repoRoot, commandRunner }))
   ) {
-    if (mode === "compile") {
-      result = await commandRunner("make", ["build"], {
-        cwd: workingDir,
-        stdio,
-      });
-    } else if (mode === "acc-relay") {
-      result = await commandRunner("make", ["acc"], { cwd: workingDir, stdio });
-    } else if (mode === "all") {
-      result = await commandRunner("make", ["test"], {
-        cwd: workingDir,
-        stdio,
+    steps.push({
+      name: "unit",
+      run: () => runMakeMode("unit", { cwd: repoRoot, stdio, commandRunner }),
+    });
+  }
+  for (const suite of Object.keys(SCRIPT_SUITE_DIRS)) {
+    if ((await findSuiteTestFiles(suite, repoRoot)).length > 0) {
+      steps.push({
+        name: suite,
+        run: () => runScriptSuite(suite, { repoRoot, stdio, commandRunner }),
       });
     }
   }
+  if (steps.length === 0) {
+    return {
+      success: false,
+      code: 1,
+      stdout: "",
+      stderr: "No test targets or test files found",
+    };
+  }
 
+  const outcomes = [];
+  for (const step of steps) {
+    outcomes.push({ name: step.name, ...(await step.run()) });
+  }
+  const failed = outcomes.filter((o) => !o.success);
   return {
-    ...result,
-    mode,
+    success: failed.length === 0,
+    code: failed.length === 0 ? 0 : failed[0].code || 1,
+    stdout: outcomes
+      .map((o) => `[${o.name}] ${o.success ? "passed" : "failed"}`)
+      .join("\n"),
+    stderr: failed
+      .map((o) => o.stderr)
+      .filter(Boolean)
+      .join("\n"),
+    steps: outcomes.map((o) => ({
+      name: o.name,
+      success: o.success,
+      code: o.code,
+    })),
   };
 }
 
@@ -259,10 +346,7 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
-) {
+if (isMainModule(import.meta.url)) {
   main().catch((err) => {
     console.error(`❌ Fatal error in test runner: ${err?.message || err}`);
     process.exit(1);

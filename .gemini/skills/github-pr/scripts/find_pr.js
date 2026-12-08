@@ -45,19 +45,19 @@ export async function findPR({ octokit, owner, repo, target }) {
         // Fallback: search open/all PRs for matching head.ref across forks
         const allPulls = octokit.paginate
           ? await octokit.paginate(octokit.rest.pulls.list, {
+            owner,
+            repo,
+            state: "all",
+            per_page: 100,
+          })
+          : (
+            await octokit.rest.pulls.list({
               owner,
               repo,
               state: "all",
               per_page: 100,
             })
-          : (
-              await octokit.rest.pulls.list({
-                owner,
-                repo,
-                state: "all",
-                per_page: 100,
-              })
-            ).data || [];
+          ).data || [];
 
         const refMatch =
           allPulls.find(

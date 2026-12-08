@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { fileExists, getRepoRoot, runCommand } from "./utils.js";
+import { fileExists, getRepoRoot, isMainModule, runCommand } from "./utils.js";
 
 export const SUPPORTED_TARGETS = [
   "all",
@@ -245,10 +244,7 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
-) {
+if (isMainModule(import.meta.url)) {
   main().catch((err) => {
     console.error(`❌ Fatal error in format runner: ${err?.message || err}`);
     process.exit(1);

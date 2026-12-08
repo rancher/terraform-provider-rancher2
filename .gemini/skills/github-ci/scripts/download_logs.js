@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { Buffer } from "node:buffer";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { getCurrentBranch, getOctokit, getRepoDetails } from "./auth.js";
 import { findFailedRuns } from "./find_failed_runs.js";
+import { fetchJobLog, isFailedJob, isMainModule, parseRunId } from "./utils.js";
 
 /**
  * Downloads logs for a workflow run and saves them locally.
@@ -29,64 +29,55 @@ export async function downloadLogs({
   // List all jobs for the workflow run across all pages
   const jobs = octokit.paginate
     ? await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRun, {
+      owner,
+      repo,
+      run_id: runId,
+      per_page: 100,
+    })
+    : (
+      await octokit.rest.actions.listJobsForWorkflowRun({
         owner,
         repo,
         run_id: runId,
-        per_page: 100,
       })
-    : (
-        await octokit.rest.actions.listJobsForWorkflowRun({
-          owner,
-          repo,
-          run_id: runId,
-        })
-      ).data.jobs || [];
+    ).data.jobs || [];
 
-  const targetJobs = failedOnly
-    ? jobs.filter(
-        (j) =>
-          j.conclusion === "failure" ||
-          j.conclusion === "timed_out" ||
-          j.conclusion === "startup_failure",
-      )
-    : jobs;
+  const targetJobs = failedOnly ? jobs.filter(isFailedJob) : jobs;
 
   let savedCount = 0;
+  const skipped = [];
 
   for (const job of targetJobs) {
-    try {
-      const response = await octokit.rest.actions.downloadJobLogsForWorkflowRun(
-        {
-          owner,
-          repo,
-          job_id: job.id,
-        },
-      );
-
-      let logText;
-      if (Buffer.isBuffer(response.data)) {
-        logText = response.data.toString("utf8");
-      } else if (
-        response.data instanceof ArrayBuffer ||
-        ArrayBuffer.isView(response.data)
-      ) {
-        logText = Buffer.from(response.data).toString("utf8");
-      } else {
-        logText =
-          typeof response.data === "string"
-            ? response.data
-            : String(response.data);
-      }
-      const safeJobName = job.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const filePath = path.join(outputDir, `job-${job.id}-${safeJobName}.log`);
-      await fs.writeFile(filePath, logText, "utf8");
-      savedCount++;
-    } catch {
-      // Some jobs might not have logs available yet
+    // fetchJobLog returns null only when the log is not (yet) available; auth
+    // and other errors propagate so a bad token is never reported as success.
+    const logText = await fetchJobLog({ octokit, owner, repo, jobId: job.id });
+    if (logText === null) {
+      skipped.push(job.id);
+      continue;
     }
+    const filePath = path.join(
+      outputDir,
+      `job-${job.id}-${safeJobFileName(job)}.log`,
+    );
+    await fs.writeFile(filePath, logText, "utf8");
+    savedCount++;
   }
 
-  return { outputDir, jobsCount: savedCount };
+  return { outputDir, jobsCount: savedCount, skippedJobIds: skipped };
+}
+
+/**
+ * Builds a filesystem-safe name for a job, falling back to `job_<id>` when the
+ * API returns a null, missing, or empty job name.
+ * @param {{id: number, name?: string|null}} job
+ * @returns {string}
+ */
+export function safeJobFileName(job) {
+  const name =
+    typeof job?.name === "string" && job.name.trim()
+      ? job.name
+      : `job_${job?.id}`;
+  return name.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
 /**
@@ -122,8 +113,9 @@ export function parseDownloadArgs(args = []) {
 
   if (positional.length > 0) {
     const first = positional[0];
-    if (/^#?\d+$/.test(first)) {
-      runId = parseInt(first.replace(/^#/, ""), 10);
+    const firstRunId = parseRunId(first);
+    if (firstRunId !== null) {
+      runId = firstRunId;
       if (positional.length > 1 && !outputDir) {
         outputDir = positional[1];
       }
@@ -136,8 +128,8 @@ export function parseDownloadArgs(args = []) {
       if (!outputDir) {
         outputDir = first;
       }
-      if (positional.length > 1 && /^#?\d+$/.test(positional[1])) {
-        runId = parseInt(positional[1].replace(/^#/, ""), 10);
+      if (positional.length > 1) {
+        runId = parseRunId(positional[1]);
       }
     }
   }
@@ -162,7 +154,7 @@ Arguments:
 
 Options:
   -o, --output <dir>           Output directory path for saved logs
-  -f, --failed-only            Download logs only for failed/timed_out jobs
+  -f, --failed-only            Download logs only for failed, timed out, cancelled, or in-progress jobs
   -h, --help                   Show this help message
 
 Environment Variables:
@@ -224,15 +216,17 @@ async function main() {
     console.log(
       `✅ Successfully saved ${result.jobsCount} job log(s) to: ${result.outputDir}`,
     );
+    if (result.skippedJobIds.length > 0) {
+      console.log(
+        `⚠️  Logs not yet available for job(s): ${result.skippedJobIds.join(", ")}`,
+      );
+    }
   } catch (err) {
     console.error(`❌ Error downloading logs: ${err.message}`);
     process.exit(1);
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

@@ -10,7 +10,7 @@ The `.gemini/` directory is a self-contained, language-agnostic agent orchestrat
 
 - The programmatic developer orchestrator and multi-agent Ralph review loop (`.gemini/orchestrator/`).
 - Deterministic lifecycle hooks and security guardrails (`.gemini/hooks/`).
-- Specialized skills for git, GitHub PRs, GitHub Actions CI, code validation, and codebase search (`.gemini/skills/`).
+- Specialized skills for git, GitHub PRs, GitHub issues, GitHub Actions CI, code validation, and codebase search (`.gemini/skills/`).
 - Autonomous planning agents (`.gemini/agents/`).
 - Self-contained dependency definitions (`.gemini/package.json`).
 

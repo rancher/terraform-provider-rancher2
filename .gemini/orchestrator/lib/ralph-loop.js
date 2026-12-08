@@ -10,6 +10,7 @@ import { stripDiffMetadata } from "./git-release.js";
 import { runQAPipeline } from "./qa-runner.js";
 import {
   exists,
+  getGeminiTmpDir,
   getRepoRoot,
   loadWorkspaceSkillsContext,
   parseJSONFromText,
@@ -230,7 +231,7 @@ export async function captureGitState({
   const maxDiffInlineChars = 50 * 1024;
   let promptDiff = diff;
   if (diff && diff.length > maxDiffInlineChars) {
-    const tmpDir = path.join(root, ".gemini/tmp");
+    const tmpDir = getGeminiTmpDir(root);
     const artifactPath = path.join(tmpDir, "staged-review.diff");
     try {
       await fs.mkdir(tmpDir, { recursive: true });
@@ -554,7 +555,7 @@ export async function formatValidationSpillover(
   }
 
   const root = repoRoot || (await getRepoRoot());
-  const tmpDir = path.join(root, ".gemini/tmp");
+  const tmpDir = getGeminiTmpDir(root);
 
   const spilloverField = async (val, filename) => {
     if (!val) {
@@ -1692,29 +1693,29 @@ export async function runRalphLoop(options = {}) {
       const promptText =
         typeof buildPrompt === "function"
           ? await buildPrompt({
-              iteration,
-              maxIterations,
-              stateBefore: currentStateBefore,
-              lastValidation,
-              lastAgentOutput,
-              repoRoot: root,
-              planPath: resolvedPlanPath,
-              activePlan: currentStateBefore.plan,
-              validationCommands,
-              skillsContext,
-            })
+            iteration,
+            maxIterations,
+            stateBefore: currentStateBefore,
+            lastValidation,
+            lastAgentOutput,
+            repoRoot: root,
+            planPath: resolvedPlanPath,
+            activePlan: currentStateBefore.plan,
+            validationCommands,
+            skillsContext,
+          })
           : String(buildPrompt || "");
 
       // Resolve system instructions
       let currentInstructions =
         typeof systemInstructions === "function"
           ? await systemInstructions({
-              iteration,
-              maxIterations,
-              stateBefore: currentStateBefore,
-              lastValidation,
-              skillsContext,
-            })
+            iteration,
+            maxIterations,
+            stateBefore: currentStateBefore,
+            lastValidation,
+            skillsContext,
+          })
           : String(systemInstructions);
 
       if (
@@ -1767,13 +1768,13 @@ export async function runRalphLoop(options = {}) {
     // Deterministic Backpressure: run machine validation if no session error
     let validationResult = sessionError
       ? {
-          success: false,
-          isSessionError: true,
-          sessionError: sessionError.message || String(sessionError),
-          stdout: "",
-          stderr: sessionError.message || String(sessionError),
-          error: sessionError.message || String(sessionError),
-        }
+        success: false,
+        isSessionError: true,
+        sessionError: sessionError.message || String(sessionError),
+        stdout: "",
+        stderr: sessionError.message || String(sessionError),
+        error: sessionError.message || String(sessionError),
+      }
       : { success: true };
     if (!sessionError && typeof validator === "function") {
       logger(`⚙️  Running deterministic validation pipeline...`);
@@ -2060,13 +2061,13 @@ export async function runImplementationRalphLoop(options = {}) {
       ? parsedItems
       : typeof suggestionsText === "string" && suggestionsText.trim()
         ? [
-            {
-              id: 1,
-              severity: "critical",
-              text: suggestionsText.trim(),
-              raw: suggestionsText.trim(),
-            },
-          ]
+          {
+            id: 1,
+            severity: "critical",
+            text: suggestionsText.trim(),
+            raw: suggestionsText.trim(),
+          },
+        ]
         : [];
 
   const totalSuggestions = remaining.length;

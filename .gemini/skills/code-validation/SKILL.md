@@ -14,6 +14,7 @@ The `code-validation` skill provides standardized, asynchronous Node.js utilitie
 ## Universal Options & Script Discovery
 
 - **Help Option (`-h`, `--help`)**: Every script in this skill supports `-h` and `--help`. Run any script with `--help` to inspect arguments and flags without opening the file:
+
   ```bash
   node .gemini/skills/code-validation/scripts/<script_name>.js --help
   ```
@@ -35,6 +36,8 @@ node .gemini/skills/code-validation/scripts/lint.js [mode]
 ```
 
 Available modes: `all`, `terraform`, `actionlint`, `eslint`, `shellcheck`, `shfmt`, `prettier`, `markdownlint`, `golangci-lint`, `tests`, `gitleaks`, `cspell`.
+
+The `eslint` mode runs `make lint-scripts` when the repository defines that target; otherwise it runs the repository's own ESLint (`node_modules/.bin/eslint`, falling back to `eslint` on `PATH`) against its own config.
 
 To automatically format code where supported during static analysis:
 
@@ -62,7 +65,9 @@ To target a specific test suite:
 node .gemini/skills/code-validation/scripts/test.js [mode]
 ```
 
-Available modes: `unit`, `compile`, `acc`, `acc-relay`, `workflow-scripts`, `agent-scripts`, `all`.
+Available modes: `unit`, `compile`, `acc`, `acc-relay`, `workflow-scripts`, `agent-scripts`, `release-scripts`, `all`.
+
+Make-backed modes fall back to conventional targets when the primary target is missing: `unit` → `test`, `compile` → `build`, `acc` → `testacc`, `acc-relay` → `acc`/`testacc`. `workflow-scripts` searches `.github/workflows/scripts/` recursively, and `release-scripts` searches `scripts/` recursively. Without a `test-all` target, `all` runs unit tests plus every Node script suite that has test files.
 
 ### 3. Automated Code Formatting
 

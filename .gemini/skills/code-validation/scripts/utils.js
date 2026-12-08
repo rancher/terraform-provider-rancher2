@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51,6 +52,64 @@ export async function fileExists(targetPath) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Reports whether the module identified by `metaUrl` is the process entry point.
+ * Real paths are compared so the check also holds when the script is invoked
+ * through a symlink (e.g. `.agents/skills/...` -> `.gemini/skills/...`).
+ * @param {string} metaUrl - The caller's `import.meta.url`
+ * @param {string} [argv1=process.argv[1]] - The entry script path
+ * @returns {boolean}
+ */
+export function isMainModule(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) {
+    return false;
+  }
+  try {
+    return (
+      realpathSync(path.resolve(argv1)) === realpathSync(fileURLToPath(metaUrl))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reports whether the makefile in `cwd` defines `target`.
+ * Uses a dry run (`make -n`) so no recipe executes; a missing makefile or rule reports false.
+ * @param {string} target - Make target name
+ * @param {object} [options]
+ * @param {string} [options.cwd] - Directory containing the makefile
+ * @param {Function} [options.commandRunner=runCommand] - Custom command runner function
+ * @returns {Promise<boolean>}
+ */
+export async function makeTargetExists(
+  target,
+  { cwd, commandRunner = runCommand } = {},
+) {
+  const res = await commandRunner("make", ["-n", target], {
+    cwd,
+    stdio: "pipe",
+  });
+  if (res.success) {
+    return true;
+  }
+  const output = `${res.stderr || ""}\n${res.stdout || ""}`;
+  return !/No rule to make target|No targets specified and no makefile found|No such file or directory/.test(
+    output,
+  );
+}
+
+/**
+ * Resolves a Node CLI binary, preferring the repository-local install.
+ * @param {string} name - Binary name (e.g. `eslint`)
+ * @param {string} cwd - Repository directory
+ * @returns {Promise<string>} Absolute path to `node_modules/.bin/<name>` when present, otherwise `name`
+ */
+export async function resolveNodeBin(name, cwd) {
+  const local = path.join(cwd, "node_modules", ".bin", name);
+  return (await fileExists(local)) ? local : name;
 }
 
 /**

@@ -1,6 +1,9 @@
 #!/usr/bin/env node
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import readline from "node:readline";
+import { isMainModule } from "./utils.js";
 
 const DEFAULT_PATTERN =
   /\b(error|fail|failure|exception|exit status|fatal|panic)\b/i;
@@ -72,20 +75,32 @@ export async function searchLogs({
         await walk(fullPath);
       } else if (entry.isFile()) {
         try {
-          const content = await fs.readFile(fullPath, "utf8");
-          const lines = content.split("\n");
-          for (let i = 0; i < lines.length; i++) {
-            if (limit && results.length >= limit) {
-              break;
+          // Stream line-by-line so multi-hundred-MB job logs are never held
+          // fully in memory, and stop reading as soon as the limit is reached.
+          const stream = createReadStream(fullPath, { encoding: "utf8" });
+          const rl = readline.createInterface({
+            input: stream,
+            crlfDelay: Infinity,
+          });
+          let lineNo = 0;
+          try {
+            for await (const rawLine of rl) {
+              lineNo++;
+              if (limit && results.length >= limit) {
+                break;
+              }
+              const cleanLine = stripAnsi(rawLine);
+              if (regex.test(cleanLine) || regex.test(rawLine)) {
+                results.push({
+                  file: path.relative(logsDir, fullPath),
+                  line: lineNo,
+                  text: cleanLine.trim(),
+                });
+              }
             }
-            const cleanLine = stripAnsi(lines[i]);
-            if (regex.test(cleanLine) || regex.test(lines[i])) {
-              results.push({
-                file: path.relative(logsDir, fullPath),
-                line: i + 1,
-                text: cleanLine.trim(),
-              });
-            }
+          } finally {
+            rl.close();
+            stream.destroy();
           }
         } catch {
           // Ignore binary or unreadable files
@@ -197,9 +212,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

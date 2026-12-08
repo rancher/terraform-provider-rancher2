@@ -60,9 +60,9 @@ export async function createBranch({
     base.startsWith("origin/") ||
     base.startsWith("upstream/")
       ? base.replace(
-          /^(?:origin|upstream|remotes\/upstream|remotes\/origin)\//,
-          "",
-        )
+        /^(?:origin|upstream|remotes\/upstream|remotes\/origin)\//,
+        "",
+      )
       : base;
 
   console.log(

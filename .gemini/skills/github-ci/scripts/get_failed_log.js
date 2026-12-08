@@ -1,7 +1,13 @@
 #!/usr/bin/env node
-import { Buffer } from "node:buffer";
 import { getCurrentBranch, getOctokit, getRepoDetails } from "./auth.js";
 import { findFailedRuns } from "./find_failed_runs.js";
+import {
+  FAILED_JOB_CONCLUSIONS,
+  fetchJobLog,
+  isFailedJob,
+  isMainModule,
+  requirePositiveInt,
+} from "./utils.js";
 
 const ANSI_REGEX = new RegExp(
   String.fromCharCode(27) + "\\[[0-9;]*[a-zA-Z]",
@@ -36,53 +42,29 @@ export async function getFailedLog({ octokit, owner, repo, runId }) {
   // List all jobs for the workflow run across all pages
   const jobs = octokit.paginate
     ? await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRun, {
+      owner,
+      repo,
+      run_id: runId,
+      per_page: 100,
+    })
+    : (
+      await octokit.rest.actions.listJobsForWorkflowRun({
         owner,
         repo,
         run_id: runId,
-        per_page: 100,
       })
-    : (
-        await octokit.rest.actions.listJobsForWorkflowRun({
-          owner,
-          repo,
-          run_id: runId,
-        })
-      ).data.jobs || [];
+    ).data.jobs || [];
 
   const failedJobs = [];
   const failureRegex =
     /\b(error|failed|failure|fatal|panic|exit code [1-9]|exit status [1-9]|undefined|cannot find|timed out)\b|##\[error\]/i;
 
   for (const job of jobs) {
-    const isFailed =
-      job.conclusion === "failure" ||
-      job.conclusion === "timed_out" ||
-      job.conclusion === "startup_failure" ||
-      job.status === "in_progress";
-    if (isFailed) {
-      let logText = "";
-      try {
-        const logRes = await octokit.rest.actions.downloadJobLogsForWorkflowRun(
-          {
-            owner,
-            repo,
-            job_id: job.id,
-          },
-        );
-        if (Buffer.isBuffer(logRes.data)) {
-          logText = logRes.data.toString("utf8");
-        } else if (
-          logRes.data instanceof ArrayBuffer ||
-          ArrayBuffer.isView(logRes.data)
-        ) {
-          logText = Buffer.from(logRes.data).toString("utf8");
-        } else {
-          logText =
-            typeof logRes.data === "string" ? logRes.data : String(logRes.data);
-        }
-      } catch {
-        // Logs might not be available
-      }
+    if (isFailedJob(job)) {
+      // fetchJobLog returns null only for unavailable logs (404/410); auth and
+      // other errors propagate instead of producing an empty "analysis".
+      const logText =
+        (await fetchJobLog({ octokit, owner, repo, jobId: job.id })) ?? "";
 
       const lines = logText.split("\n");
       const errorLines = lines
@@ -130,24 +112,18 @@ export function parseFailedLogArgs(args = []) {
       (a === "-r" || a === "--run" || a === "--run-id") &&
       i + 1 < args.length
     ) {
-      const parsed = parseInt(args[++i].replace(/^#/, ""), 10);
-      if (!isNaN(parsed)) {
-        runId = parsed;
-      }
+      runId = requirePositiveInt(a, args[++i], { allowHash: true });
     } else if (
       a.startsWith("-r=") ||
       a.startsWith("--run=") ||
       a.startsWith("--run-id=")
     ) {
-      const parsed = parseInt(
-        a.slice(a.indexOf("=") + 1).replace(/^#/, ""),
-        10,
-      );
-      if (!isNaN(parsed)) {
-        runId = parsed;
-      }
+      const eq = a.indexOf("=");
+      runId = requirePositiveInt(a.slice(0, eq), a.slice(eq + 1), {
+        allowHash: true,
+      });
     } else if (/^#?\d+$/.test(a)) {
-      runId = parseInt(a.replace(/^#/, ""), 10);
+      runId = requirePositiveInt("run_id", a, { allowHash: true });
     } else if (a !== "current" && !a.startsWith("-")) {
       targetBranch = a;
     }
@@ -184,7 +160,14 @@ async function main() {
     printHelp();
     process.exit(0);
   }
-  const { runId: parsedRunId, targetBranch } = parseFailedLogArgs(args);
+  let parsedArgs;
+  try {
+    parsedArgs = parseFailedLogArgs(args);
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
+  const { runId: parsedRunId, targetBranch } = parsedArgs;
   let runId = parsedRunId;
 
   const { owner, repo } = await getRepoDetails();
@@ -243,11 +226,8 @@ async function main() {
     for (const item of failedJobs) {
       console.log(`\n❌ Job: ${item.job.name} (ID: ${item.job.id})`);
       const failedSteps =
-        item.job.steps?.filter(
-          (s) =>
-            s.conclusion === "failure" ||
-            s.conclusion === "timed_out" ||
-            s.conclusion === "startup_failure",
+        item.job.steps?.filter((s) =>
+          FAILED_JOB_CONCLUSIONS.has(s.conclusion),
         ) || [];
       for (const step of failedSteps) {
         console.log(
@@ -278,9 +258,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

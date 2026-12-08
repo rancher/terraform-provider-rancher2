@@ -1,115 +1,173 @@
-import { exec, execFile } from "node:child_process";
+import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
   fileAffectsProduct,
-  getProductRoots,
-  validateCommitTitle,
-} from "../../skills/git/scripts/commit.js";
+  resolveProductRoots,
+} from "../../skills/git/scripts/product-roots.js";
+import { validateCommitTitle } from "../../skills/git/scripts/commit.js";
+import { getRepoRoot } from "./utils.js";
 
-const execAsync = promisify(exec);
-const execFileAsync = promisify(execFile);
+const MAX_BUFFER = 10 * 1024 * 1024;
+const STAGE_CHUNK_SIZE = 100;
+
+/** Branches that must never receive direct commits. */
+export const PROTECTED_BRANCHES = ["main", "master"];
 
 /**
- * Gets the current unstaged and staged git diff.
- * @returns {Promise<string>} The git diff
+ * Injectable process helpers so tests can exercise the git flow without a repository.
  */
-export async function getGitDiff() {
-  const { stdout } = await execAsync("git diff --no-ext-diff HEAD", {
-    maxBuffer: 10 * 1024 * 1024,
+export const sys = {
+  execFileAsync: promisify(execFile),
+  getRepoRoot,
+};
+
+/**
+ * Runs git in the repository root so results never depend on the caller's cwd.
+ * @param {string} repoRoot
+ * @param {Array<string>} args
+ * @returns {Promise<string>} stdout
+ */
+async function git(repoRoot, args) {
+  const { stdout } = await sys.execFileAsync("git", args, {
+    cwd: repoRoot,
+    maxBuffer: MAX_BUFFER,
   });
   return stdout;
 }
 
 /**
- * Checks if the cached (staged) or active changes affect product files.
+ * Resolves the repository root, preferring an explicit override.
+ * @param {string} [repoRoot]
+ * @returns {Promise<string>}
+ */
+async function resolveRoot(repoRoot) {
+  return repoRoot || (await sys.getRepoRoot());
+}
+
+/**
+ * Gets the current unstaged and staged git diff.
+ * @param {{repoRoot?: string}} [options]
+ * @returns {Promise<string>} The git diff
+ */
+export async function getGitDiff({ repoRoot } = {}) {
+  return git(await resolveRoot(repoRoot), ["diff", "--no-ext-diff", "HEAD"]);
+}
+
+/**
+ * Lists changed paths relative to HEAD plus untracked, non-ignored files.
+ * @param {string} repoRoot
+ * @returns {Promise<Array<string>>}
+ */
+export async function listChangedFiles(repoRoot) {
+  const [tracked, untracked] = await Promise.all([
+    git(repoRoot, ["diff", "-z", "--no-ext-diff", "--name-only", "HEAD"]),
+    git(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]),
+  ]);
+  return [
+    ...new Set(
+      [...tracked.split("\0"), ...untracked.split("\0")]
+        .map((f) => f.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+/**
+ * Checks whether tracked changes or new untracked files affect product files.
+ * @param {{repoRoot?: string, files?: Array<string>}} [options] - When files is
+ *   given, only those paths are evaluated (the set that will be committed).
  * @returns {Promise<boolean>}
  */
-export async function affectsProductFiles() {
-  const { stdout: diffFiles } = await execAsync(
-    "git diff --no-ext-diff --name-only HEAD",
-    {
-      maxBuffer: 10 * 1024 * 1024,
-    },
-  );
-  const changedFiles = diffFiles
-    .split("\n")
-    .map((f) => f.trim())
-    .filter(Boolean);
-  const roots = await getProductRoots();
+export async function affectsProductFiles({ repoRoot, files } = {}) {
+  const root = await resolveRoot(repoRoot);
+  const changedFiles =
+    Array.isArray(files) && files.length > 0
+      ? files
+      : await listChangedFiles(root);
+  const { roots } = resolveProductRoots(root);
   return changedFiles.some((f) => fileAffectsProduct(f, roots));
 }
 
 /**
  * Validates a candidate commit message against the repository rules.
  * @param {string} message - The commit message to validate
+ * @param {{repoRoot?: string, files?: Array<string>}} [options]
  * @returns {Promise<{valid: boolean, reason?: string}>}
  */
-export async function validateMessage(message) {
-  const isProduct = await affectsProductFiles();
-  const result = validateCommitTitle(message, isProduct, false);
-  return result;
+export async function validateMessage(message, options = {}) {
+  const isProduct = await affectsProductFiles(options);
+  const title = (message || "").split(/\r?\n/)[0].trim();
+  return validateCommitTitle(title, isProduct, false);
 }
 
 /**
- * Stages all changes and executes a signed, validated git commit.
+ * Validates, stages, and executes a signed, signed-off git commit from the
+ * repository root. The message is validated before anything is staged so a
+ * rejected message never leaves the index modified.
  * @param {string} commitMessage - The message to commit with
+ * @param {Array<string>|null} [filesToStage] - Explicit paths; defaults to all modified/untracked paths
+ * @param {{repoRoot?: string}} [options]
  * @returns {Promise<{stdout: string, stderr: string}>} The commit result
  */
-export async function stageAndCommit(commitMessage, filesToStage = null) {
-  // Prevent commits directly to the main branch
-  const { stdout: branchOutput } = await execAsync(
-    "git rev-parse --abbrev-ref HEAD",
-  );
-  if (branchOutput.trim() === "main") {
-    throw new Error('Commits directly to the "main" branch are not allowed.');
+export async function stageAndCommit(
+  commitMessage,
+  filesToStage = null,
+  { repoRoot } = {},
+) {
+  const root = await resolveRoot(repoRoot);
+
+  const branch = (
+    await git(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+  ).trim();
+  if (PROTECTED_BRANCHES.includes(branch)) {
+    throw new Error(
+      `Commits directly to the "${branch}" branch are not allowed.`,
+    );
   }
 
-  if (Array.isArray(filesToStage) && filesToStage.length > 0) {
-    const chunkSize = 100;
-    for (let i = 0; i < filesToStage.length; i += chunkSize) {
-      const chunk = filesToStage.slice(i, i + chunkSize);
-      await execFileAsync("git", ["add", ...chunk], {
-        maxBuffer: 10 * 1024 * 1024,
-      });
-    }
+  const explicit = Array.isArray(filesToStage) && filesToStage.length > 0;
+  let paths;
+  if (explicit) {
+    paths = filesToStage;
   } else {
-    // Get explicitly modified and untracked files
     const scriptPath = path.join(
-      process.cwd(),
+      root,
       ".gemini/skills/git/scripts/get_modified_paths.js",
     );
-    const { stdout: pathsOutput } = await execAsync(`node "${scriptPath}"`);
-    const modifiedPaths = pathsOutput
+    const { stdout } = await sys.execFileAsync(process.execPath, [scriptPath], {
+      cwd: root,
+      maxBuffer: MAX_BUFFER,
+    });
+    paths = stdout
       .split("\n")
       .map((p) => p.trim())
       .filter(Boolean);
-
-    if (modifiedPaths.length > 0) {
-      // Stage files in chunks to prevent E2BIG (Argument list too long) OS errors
-      const chunkSize = 100;
-      for (let i = 0; i < modifiedPaths.length; i += chunkSize) {
-        const chunk = modifiedPaths.slice(i, i + chunkSize);
-        await execFileAsync("git", ["add", ...chunk], {
-          maxBuffer: 10 * 1024 * 1024,
-        });
-      }
-    }
+  }
+  if (paths.length === 0) {
+    throw new Error("No modified or untracked paths found to commit.");
   }
 
-  // Verify the message before committing
-  const validation = await validateMessage(commitMessage);
+  const validation = await validateMessage(commitMessage, {
+    repoRoot: root,
+    files: paths,
+  });
   if (!validation.valid) {
     throw new Error(`Commit message validation failed: ${validation.reason}`);
   }
 
-  // Perform signed and signed-off commit
+  // Stage in chunks to avoid E2BIG; `--` keeps paths beginning with `-` from being parsed as options.
+  for (let i = 0; i < paths.length; i += STAGE_CHUNK_SIZE) {
+    await git(root, ["add", "--", ...paths.slice(i, i + STAGE_CHUNK_SIZE)]);
+  }
+
   const commitArgs = ["commit", "-s", "-S", "-m", commitMessage];
-  if (Array.isArray(filesToStage) && filesToStage.length > 0) {
+  if (explicit) {
     commitArgs.push("--", ...filesToStage);
   }
-  const { stdout, stderr } = await execFileAsync("git", commitArgs, {
-    maxBuffer: 10 * 1024 * 1024,
+  const { stdout, stderr } = await sys.execFileAsync("git", commitArgs, {
+    cwd: root,
+    maxBuffer: MAX_BUFFER,
   });
   return { stdout, stderr };
 }

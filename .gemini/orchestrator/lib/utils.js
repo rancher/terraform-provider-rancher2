@@ -281,6 +281,22 @@ export async function getRepoRoot() {
 }
 
 /**
+ * Resolves the platform scratch directory (`<repo>/.gemini/tmp`) for a repo root.
+ * Guards against a root that already points at the `.gemini` directory itself
+ * (for example when tooling runs with cwd inside `.gemini/`), which would
+ * otherwise create a nested `.gemini/.gemini/tmp` tree.
+ * @param {string} root Repository root (or the `.gemini` directory itself)
+ * @returns {string}
+ */
+export function getGeminiTmpDir(root) {
+  const resolved = path.resolve(root || process.cwd());
+  if (path.basename(resolved) === ".gemini") {
+    return path.join(resolved, "tmp");
+  }
+  return path.join(resolved, ".gemini", "tmp");
+}
+
+/**
  * Checks if a file exists.
  * @param {string} filePath
  * @returns {Promise<boolean>}
@@ -1052,38 +1068,38 @@ export function formatToolAction(toolName, args = {}) {
 
   const normalizedToolName = String(toolName).toLowerCase();
   switch (normalizedToolName) {
-    case "run_shell_command":
-      return `Shell ${toolArgs.command || ""}`.trim();
-    case "read_file":
-      return `ReadFile ${toolArgs.file_path || ""}`.trim();
-    case "write_file":
-      return `WriteFile ${toolArgs.file_path || ""}`.trim();
-    case "replace":
-      return `Replace ${toolArgs.file_path || ""}`.trim();
-    case "grep_search":
-    case "grepsearch":
-      return `GrepSearch ${toolArgs.pattern ? `'${toolArgs.pattern}'` : ""}`.trim();
-    case "glob":
-      return `Glob ${toolArgs.pattern ? `'${toolArgs.pattern}'` : ""}`.trim();
-    case "list_directory":
-      return `ListDirectory ${toolArgs.dir_path || "."}`.trim();
-    case "ask_user":
-      return "AskUser";
-    case "update_topic":
-      return `UpdateTopic ${toolArgs.title || toolArgs.strategic_intent || ""}`.trim();
-    default: {
-      const pascal = toolName
-        .split("_")
-        .map((part) =>
-          part.length > 0 ? part[0].toUpperCase() + part.slice(1) : "",
-        )
-        .join("");
-      const firstArg =
+  case "run_shell_command":
+    return `Shell ${toolArgs.command || ""}`.trim();
+  case "read_file":
+    return `ReadFile ${toolArgs.file_path || ""}`.trim();
+  case "write_file":
+    return `WriteFile ${toolArgs.file_path || ""}`.trim();
+  case "replace":
+    return `Replace ${toolArgs.file_path || ""}`.trim();
+  case "grep_search":
+  case "grepsearch":
+    return `GrepSearch ${toolArgs.pattern ? `'${toolArgs.pattern}'` : ""}`.trim();
+  case "glob":
+    return `Glob ${toolArgs.pattern ? `'${toolArgs.pattern}'` : ""}`.trim();
+  case "list_directory":
+    return `ListDirectory ${toolArgs.dir_path || "."}`.trim();
+  case "ask_user":
+    return "AskUser";
+  case "update_topic":
+    return `UpdateTopic ${toolArgs.title || toolArgs.strategic_intent || ""}`.trim();
+  default: {
+    const pascal = toolName
+      .split("_")
+      .map((part) =>
+        part.length > 0 ? part[0].toUpperCase() + part.slice(1) : "",
+      )
+      .join("");
+    const firstArg =
         Object.keys(toolArgs).length > 0
           ? String(Object.values(toolArgs)[0])
           : "";
-      return firstArg ? `${pascal} ${firstArg}`.trim() : pascal;
-    }
+    return firstArg ? `${pascal} ${firstArg}`.trim() : pascal;
+  }
   }
 }
 

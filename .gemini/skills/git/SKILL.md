@@ -14,6 +14,7 @@ The `git` skill provides a safe, curated, and standardized set of Git utilities 
 ## Universal Options & Script Discovery
 
 - **Help Option (`-h`, `--help`)**: Every script in this skill supports `-h` and `--help`. Whenever you need to discover available arguments, positional parameters, or flags for any script, execute it with `--help` instead of reading the source file:
+
   ```bash
   node ./scripts/<script_name>.js --help
   ```
@@ -23,18 +24,25 @@ The `git` skill provides a safe, curated, and standardized set of Git utilities 
 ### 1. Check Workspace and Branch Status
 
 - **Working Tree & Branch Status**: View uncommitted changes and list files changed in the current branch compared to the base branch (`main`, `master`, or specified `-b base-branch`):
+
   ```bash
   node ./scripts/get_files_changed.js [-b base-branch]
   ```
+
 - **List Modified/Untracked Paths**: Get a clean list of explicit file paths that have been modified or are untracked:
+
   ```bash
   node ./scripts/get_modified_paths.js
   ```
+
 - **Inspect Staged Files in Index**: Inspect what files are currently staged, their stage slot (0 for normal, 1-3 for merge conflicts), and their cached diff status (`A`, `M`, `D`, etc.), or retrieve just file names with `--name-only`:
+
   ```bash
   node ./scripts/get_staged_files.js [--name-only]
   ```
+
 - **Inspect Files in a Commit**: List all file paths changed, added, or deleted in a specific commit, ref, or HEAD (with seamless root-commit support):
+
   ```bash
   node ./scripts/get_commit_files.js [commit_or_ref] [--json]
   ```
@@ -42,10 +50,13 @@ The `git` skill provides a safe, curated, and standardized set of Git utilities 
 ### 2. Review Detailed Diffs
 
 - **Uncommitted Changes (Staged & Unstaged)**: View a full diff of local changes in the working directory and staging area, optionally filtering by specific files, scoping to `--staged` or `--unstaged`, or requesting a compact summary with `--stat` or `--name-only`:
+
   ```bash
   node ./scripts/get_diff_to_review.js [--staged|--unstaged] [--stat|--name-only] [file_path...]
   ```
+
 - **Branch Changes**: View all changes introduced in the current branch relative to the base branch (`main`, `master`, or specified `-b base-branch`), optionally filtering by specific files or requesting a compact summary with `--stat` or `--name-only`:
+
   ```bash
   node ./scripts/get_branch_changes.js [--stat|--name-only] [-b base-branch] [file_path...]
   ```
@@ -62,11 +73,14 @@ node ./scripts/read-ignored-file.js <file_path> [start_line] [end_line]
 
 - **Create New Branch (with Fork Upstream Sync)**:
   Syncs the local base branch (`main` or `master`) from the upstream remote before creating and checking out a new feature branch:
+
   ```bash
   node ./scripts/create-branch.js <branch-name> [base-branch]
   ```
+
 - **Switch Branch**:
   Safely switches between existing local or remote branches:
+
   ```bash
   node ./scripts/switch-branch.js <branch-name>
   ```
@@ -77,6 +91,12 @@ To stage specific modified files while ensuring files blocked by `.aiexclude` ca
 
 ```bash
 node ./scripts/stage-files.js <file1> [file2...]
+```
+
+Paths after `--` are always treated as paths, even when they begin with `-`:
+
+```bash
+node ./scripts/stage-files.js -- -odd-name.txt
 ```
 
 To stage all modified tracked files:
@@ -105,10 +125,16 @@ node ./scripts/unstage-files.js --all
 
 ### 6. Create Compliant Commits
 
-To create a commit that blocks commits to `main`/`master`, validates against Conventional Commits, verifies product boundary semver rules (changes outside `internal/` cannot use `feat` or `!`), and runs spell checks:
+To create a commit that blocks commits to `main`/`master`, validates against Conventional Commits, verifies product boundary semver rules (changes outside the product roots cannot use `feat` or `!`), and runs spell checks:
 
 ```bash
 node ./scripts/commit.js -m "fix: your commit message"
+```
+
+Product roots resolve in this order: `project.productPaths` in `.gemini/settings.json`, then layout detection (top-level directories containing Go sources, excluding tests, examples, docs, and tooling), then the fallback `internal/`. To see the roots for the current repository:
+
+```bash
+node ./scripts/product-roots.js
 ```
 
 To create a validated commit and push it to your personal fork remote (`origin`) in a single step:
@@ -178,10 +204,13 @@ node ./scripts/push.js --dry-run
 ### 9. View Commit Log and File History
 
 - **View Recent Commits**: View a concise, color-stripped oneline commit history on the current branch or scoped to a specific file or branch:
+
   ```bash
   node ./scripts/get_commit_log.js [-n limit] [-f file] [-b branch]
   ```
+
 - **Retrieve Deleted/Historical File Contents**: Retrieve contents of a deleted or historical file from Git history at the latest commit or a specific revision/commit SHA:
+
   ```bash
   node ./scripts/get_deleted_file.js <file_path> [commit_or_rev]
   ```

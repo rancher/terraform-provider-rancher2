@@ -1216,63 +1216,63 @@ ${activePlanContent}
       captureState:
         selection === "6"
           ? (opts) =>
-              captureGitState({
-                ...opts,
-                stageBeforeIteration: false,
-                stagedOnly: true,
-                scopedFiles: Array.from(reviewScopeFiles || stagedFiles),
-              })
+            captureGitState({
+              ...opts,
+              stageBeforeIteration: false,
+              stagedOnly: true,
+              scopedFiles: Array.from(reviewScopeFiles || stagedFiles),
+            })
           : null,
       implementationCaptureState:
         selection === "6"
           ? async (opts) => {
-              const currentPaths = await getWorkingTreePaths(repoRoot);
-              const activeScopedFiles = new Set(
-                reviewScopeFiles || stagedFiles,
-              );
-              for (const p of currentPaths) {
-                if (!(
-                  initialUnstagedPaths &&
+            const currentPaths = await getWorkingTreePaths(repoRoot);
+            const activeScopedFiles = new Set(
+              reviewScopeFiles || stagedFiles,
+            );
+            for (const p of currentPaths) {
+              if (!(
+                initialUnstagedPaths &&
                   isFileInReviewScope(p, initialUnstagedPaths)
-                )) {
-                  activeScopedFiles.add(p);
-                }
+              )) {
+                activeScopedFiles.add(p);
               }
-              return captureGitState({
-                ...opts,
-                stageBeforeIteration: false,
-                stagedOnly: false,
-                scopedFiles: Array.from(activeScopedFiles),
-              });
             }
+            return captureGitState({
+              ...opts,
+              stageBeforeIteration: false,
+              stagedOnly: false,
+              scopedFiles: Array.from(activeScopedFiles),
+            });
+          }
           : null,
       stageFn:
         selection === "6"
           ? async ({ repoRoot: root }) => {
-              const currentPaths = await getWorkingTreePaths(root);
-              const filesToStage = currentPaths.filter(
-                (p) =>
-                  isFileInReviewScope(p, reviewScopeFiles) ||
+            const currentPaths = await getWorkingTreePaths(root);
+            const filesToStage = currentPaths.filter(
+              (p) =>
+                isFileInReviewScope(p, reviewScopeFiles) ||
                   !(
                     initialUnstagedPaths &&
                     isFileInReviewScope(p, initialUnstagedPaths)
                   ),
-              );
-              if (filesToStage.length > 0) {
-                for (const file of filesToStage) {
-                  reviewScopeFiles.add(file);
-                }
-                const stageScript = path.join(
-                  root,
-                  ".gemini/skills/git/scripts/stage-files.js",
-                );
-                await execFileAsync(
-                  process.execPath,
-                  [stageScript, ...filesToStage],
-                  { cwd: root },
-                );
+            );
+            if (filesToStage.length > 0) {
+              for (const file of filesToStage) {
+                reviewScopeFiles.add(file);
               }
+              const stageScript = path.join(
+                root,
+                ".gemini/skills/git/scripts/stage-files.js",
+              );
+              await execFileAsync(
+                process.execPath,
+                [stageScript, ...filesToStage],
+                { cwd: root },
+              );
             }
+          }
           : null,
       proModel: models.pro,
       flashModel: models.flash,

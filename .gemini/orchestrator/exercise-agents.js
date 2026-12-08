@@ -8,16 +8,128 @@ import { getRepoRoot } from "./lib/utils.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Open/Closed Principle compliant: Load models dynamically via environment variables with a safe fallback
-const models = process.env.GEMINI_EXERCISE_MODELS
-  ? process.env.GEMINI_EXERCISE_MODELS.split(",").map((m) => m.trim())
-  : [
-      "gemini-3.1-pro-preview",
-      "gemini-3.8-flash",
-      "gemini-2.5-pro",
-      "gemini-3.1-flash-lite",
-    ];
+export const DEFAULT_EXERCISE_MODELS = [
+  "gemini-3.1-pro-preview",
+  "gemini-3.8-flash",
+  "gemini-2.5-pro",
+  "gemini-3.1-flash-lite",
+];
 
-async function main() {
+/** Upper bound for one model's session init + streamed response, so a stalled SDK stream cannot hang cron. */
+export const DEFAULT_EXERCISE_TIMEOUT_MS = 60000;
+
+/**
+ * Parses the comma-separated GEMINI_EXERCISE_MODELS list, ignoring blanks.
+ * @param {string|undefined} [envModels]
+ * @returns {Array<string>}
+ */
+export function parseExerciseModels(
+  envModels = process.env.GEMINI_EXERCISE_MODELS,
+) {
+  if (!envModels) {
+    return DEFAULT_EXERCISE_MODELS;
+  }
+  const parsed = envModels
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return parsed.length > 0 ? parsed : DEFAULT_EXERCISE_MODELS;
+}
+
+/**
+ * Closes an SDK session, swallowing close errors so cleanup never masks the real result.
+ * @param {{close?: Function}|undefined} session
+ * @returns {Promise<void>}
+ */
+export async function closeSessionSafe(session) {
+  if (session && typeof session.close === "function") {
+    try {
+      await session.close();
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+}
+
+/**
+ * Sends one greeting to a model with a hard deadline covering session
+ * initialization and the full streamed response. The session is always closed.
+ * @param {string} model
+ * @param {object} [options]
+ * @param {(model: string) => {session: Function}} [options.createAgent]
+ * @param {number} [options.timeoutMs]
+ * @param {(text: string) => void} [options.onText]
+ * @returns {Promise<string>} The response text
+ */
+export async function exerciseModel(
+  model,
+  {
+    createAgent = (m) =>
+      new GeminiCliAgent({
+        model: m,
+        instructions: "You are a polite, helpful assistant.",
+      }),
+    timeoutMs = DEFAULT_EXERCISE_TIMEOUT_MS,
+    onText = () => {},
+  } = {},
+) {
+  const controller = new globalThis.AbortController();
+  let timeoutId;
+  let session;
+  const deadline = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      const err = new Error(
+        `Model quota exercise request timed out after ${Math.round(timeoutMs / 1000)}s.`,
+      );
+      controller.abort(err);
+      reject(err);
+    }, timeoutMs);
+  });
+
+  const run = async () => {
+    session = createAgent(model).session();
+    await session.initialize();
+    const greetingPrompt = `Good morning! It is 8:00 AM. Just saying a quick hello to confirm you are awake and ready for the day!`;
+    let responseText = "";
+    for await (const chunk of session.sendStream(
+      greetingPrompt,
+      controller.signal,
+    )) {
+      if (chunk.type === "content") {
+        const text = chunk.value || "";
+        onText(text);
+        responseText += text;
+      }
+    }
+    if (!responseText.trim()) {
+      throw new Error("Received empty response from model.");
+    }
+    return responseText;
+  };
+
+  try {
+    // Race against the deadline: an SDK stream that ignores the abort signal still cannot block forever.
+    return await Promise.race([run(), deadline]);
+  } finally {
+    clearTimeout(timeoutId);
+    await closeSessionSafe(session);
+  }
+}
+
+/**
+ * Computes the process exit code: failure when models were requested and none passed.
+ * @param {{passed: Array}} summary
+ * @param {number} modelCount
+ * @returns {number}
+ */
+export function computeExitCode(summary, modelCount) {
+  return modelCount > 0 && summary.passed.length === 0 ? 1 : 0;
+}
+
+export async function main({
+  models = parseExerciseModels(),
+  exercise = exerciseModel,
+} = {}) {
   const repoRoot = await getRepoRoot();
   if (process.cwd() !== repoRoot) {
     process.chdir(repoRoot);
@@ -51,35 +163,14 @@ async function main() {
     log(`=========================================`);
 
     try {
-      // Instantiate fast agent using the SDK with the target model
-      const agent = new GeminiCliAgent({
-        model: model,
-        instructions: "You are a polite, helpful assistant.",
-      });
-
-      const controller = new globalThis.AbortController();
-      const greetingPrompt = `Good morning! It is 8:00 AM. Just saying a quick hello to confirm you are awake and ready for the day!`;
-
-      const session = agent.session();
-      await session.initialize();
-      const stream = session.sendStream(greetingPrompt, controller.signal);
-      let responseText = "";
-
-      for await (const chunk of stream) {
-        if (chunk.type === "content") {
-          const text = chunk.value || "";
+      await exercise(model, {
+        onText: (text) => {
           process.stdout.write(text);
-          responseText += text;
           logContent += text;
-        }
-      }
-
-      if (responseText.trim()) {
-        log(`\n\n🟢 ${model} quota inception successful!`);
-        summary.passed.push(model);
-      } else {
-        throw new Error("Received empty response from model.");
-      }
+        },
+      });
+      log(`\n\n🟢 ${model} quota inception successful!`);
+      summary.passed.push(model);
     } catch (err) {
       logError(`\n\n🔴 ${model} quota inception failed: ${err.message}`);
       summary.failed.push({ model, reason: err.message });
@@ -104,9 +195,35 @@ async function main() {
 
   await fs.writeFile(logFilePath, logContent, "utf-8");
   console.log(`\n📝 Full morning check-in logged to: ${logFilePath}`);
+
+  process.exitCode = computeExitCode(summary, models.length);
+  return summary;
 }
 
-main().catch((err) => {
-  console.error(`❌ Fatal Exercise Agents Error: ${err.stack || err.message}`);
-  process.exit(1);
-});
+/**
+ * Reports whether this module is the entry point (symlink-safe).
+ * @returns {Promise<boolean>}
+ */
+async function isEntryPoint() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    const [entry, self] = await Promise.all([
+      fs.realpath(path.resolve(process.argv[1])),
+      fs.realpath(fileURLToPath(import.meta.url)),
+    ]);
+    return entry === self;
+  } catch {
+    return false;
+  }
+}
+
+if (await isEntryPoint()) {
+  main().catch((err) => {
+    console.error(
+      `❌ Fatal Exercise Agents Error: ${err.stack || err.message}`,
+    );
+    process.exit(1);
+  });
+}

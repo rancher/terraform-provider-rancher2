@@ -110,5 +110,8 @@
   "hooksConfig": {
     "disabled": [],
     "enabled": true
+  },
+  "project": {
+    "productPaths": ["rancher/", "rancher2/", "internal/"]
   }
 }

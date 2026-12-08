@@ -793,4 +793,10 @@ test("pr-remediation - buildPRReviewImplementationPrompt", () => {
       "<active_plan>\n# Active Plan\n\nTask list.\n</active_plan>",
     ),
   );
+  // Policy: Windows is out of scope and POSIX is the supported target (never the reverse).
+  assert.match(
+    prompt,
+    /Windows is strictly out of scope; POSIX .* is the only supported target/,
+  );
+  assert.doesNotMatch(prompt, /POSIX is strictly out of scope/);
 });

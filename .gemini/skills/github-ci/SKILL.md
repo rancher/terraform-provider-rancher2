@@ -14,13 +14,16 @@ The `github-ci` skill provides tools to investigate and resolve failed GitHub Ac
 ## Universal Options & Environment Variables
 
 - **Help Option (`-h`, `--help`)**: Every script supports `-h` and `--help`. Run any script with `--help` to view parameter syntax, flags, and usage without reading the script file:
+
   ```bash
   node ./scripts/<script_name>.js --help
   ```
+
 - **Environment Variables**:
   - `GH_REPO` / `GITHUB_REPOSITORY`: Explicit target repository in `owner/repo` format (e.g. `rancher/terraform-provider-file`). Overrides git remote detection.
   - `GITHUB_TOKEN` / `GH_TOKEN`: GitHub personal access token or app installation token. When omitted, scripts automatically fall back to the token stored in GitHub CLI (`gh auth token`).
   - Verify authentication and repository detection anytime by running:
+
     ```bash
     node ./scripts/auth.js --help
     ```
@@ -73,7 +76,7 @@ For in-depth analysis when full log dumps are required, download and extract all
 node ./scripts/download_logs.js [run_id] [--failed-only]
 ```
 
-If `run_id` is omitted or set to `current`, it automatically targets the most recent failed workflow run on the current branch. You can also specify a custom output directory or download only failed job logs with `--failed-only`:
+If `run_id` is omitted or set to `current`, it automatically targets the most recent failed workflow run on the current branch. You can also specify a custom output directory or download only failed, timed out, cancelled, or in-progress job logs with `--failed-only`:
 
 ```bash
 node ./scripts/download_logs.js [run_id] [/path/to/directory] [--failed-only]

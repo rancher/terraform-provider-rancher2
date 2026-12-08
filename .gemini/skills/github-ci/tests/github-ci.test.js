@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { Buffer } from "node:buffer";
 import path from "node:path";
+import { URL } from "node:url";
 import test from "node:test";
 import {
   getCurrentBranch,
@@ -8,11 +9,16 @@ import {
   getRepoDetails,
   sys,
 } from "../scripts/auth.js";
-import { downloadLogs, parseDownloadArgs } from "../scripts/download_logs.js";
+import {
+  downloadLogs,
+  parseDownloadArgs,
+  safeJobFileName,
+} from "../scripts/download_logs.js";
 import { findFailedRuns, parseRunArgs } from "../scripts/find_failed_runs.js";
 import { getFailedLog, parseFailedLogArgs } from "../scripts/get_failed_log.js";
 import { listRuns } from "../scripts/list_runs.js";
 import { parseSearchArgs, searchLogs } from "../scripts/search_logs.js";
+import { isFailedJob, parsePositiveInt, parseRunId } from "../scripts/utils.js";
 
 test("github-ci skill - getRepoDetails unit tests", async (t) => {
   await t.test(
@@ -1137,4 +1143,406 @@ test("github-ci skill - parseRunArgs and parseDownloadArgs CLI parsing unit test
       limit: 50,
     });
   });
+});
+
+test("github-ci skill - restored failure-handling regressions", async (t) => {
+  const fsp = await import("node:fs/promises");
+  const os = await import("node:os");
+  const authError = (status) =>
+    Object.assign(new Error(`HTTP ${status}`), { status });
+
+  await t.test(
+    "isFailedJob covers failure, timed_out, startup_failure, cancelled, and in_progress",
+    () => {
+      for (const conclusion of [
+        "failure",
+        "timed_out",
+        "startup_failure",
+        "cancelled",
+      ]) {
+        assert.strictEqual(
+          isFailedJob({ conclusion, status: "completed" }),
+          true,
+          conclusion,
+        );
+      }
+      assert.strictEqual(
+        isFailedJob({ conclusion: null, status: "in_progress" }),
+        true,
+      );
+      assert.strictEqual(
+        isFailedJob({ conclusion: "success", status: "completed" }),
+        false,
+      );
+      assert.strictEqual(
+        isFailedJob({ conclusion: "skipped", status: "completed" }),
+        false,
+      );
+      assert.strictEqual(
+        isFailedJob({ conclusion: null, status: "queued" }),
+        false,
+      );
+    },
+  );
+
+  await t.test(
+    "downloadLogs --failed-only saves cancelled and in-progress jobs",
+    async () => {
+      const mockOctokit = {
+        paginate: async () => [
+          { id: 1, name: "ok", conclusion: "success", status: "completed" },
+          { id: 2, name: "fail", conclusion: "failure", status: "completed" },
+          {
+            id: 3,
+            name: "cancel",
+            conclusion: "cancelled",
+            status: "completed",
+          },
+          { id: 4, name: "running", conclusion: null, status: "in_progress" },
+          {
+            id: 5,
+            name: "timeout",
+            conclusion: "timed_out",
+            status: "completed",
+          },
+          {
+            id: 6,
+            name: "startup",
+            conclusion: "startup_failure",
+            status: "completed",
+          },
+        ],
+        rest: {
+          actions: {
+            downloadJobLogsForWorkflowRun: async () => ({ data: "log" }),
+          },
+        },
+      };
+      const tempDir = await fsp.mkdtemp(
+        path.join(os.tmpdir(), "ci-failed-only-"),
+      );
+      try {
+        const result = await downloadLogs({
+          octokit: mockOctokit,
+          owner: "o",
+          repo: "r",
+          runId: 1,
+          outputDir: tempDir,
+          failedOnly: true,
+        });
+        assert.strictEqual(result.jobsCount, 5);
+        const files = (await fsp.readdir(tempDir)).sort();
+        assert.ok(files.some((f) => f.startsWith("job-3-")));
+        assert.ok(files.some((f) => f.startsWith("job-4-")));
+        assert.ok(!files.some((f) => f.startsWith("job-1-")));
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "downloadLogs falls back to job_<id> when job.name is null, missing, or empty",
+    async () => {
+      const mockOctokit = {
+        paginate: async () => [
+          { id: 11, name: null },
+          { id: 12 },
+          { id: 13, name: "  " },
+        ],
+        rest: {
+          actions: {
+            downloadJobLogsForWorkflowRun: async () => ({ data: "log" }),
+          },
+        },
+      };
+      const tempDir = await fsp.mkdtemp(
+        path.join(os.tmpdir(), "ci-null-name-"),
+      );
+      try {
+        const result = await downloadLogs({
+          octokit: mockOctokit,
+          owner: "o",
+          repo: "r",
+          runId: 1,
+          outputDir: tempDir,
+        });
+        assert.strictEqual(result.jobsCount, 3);
+        const files = (await fsp.readdir(tempDir)).sort();
+        assert.deepStrictEqual(files, [
+          "job-11-job_11.log",
+          "job-12-job_12.log",
+          "job-13-job_13.log",
+        ]);
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+      assert.strictEqual(
+        safeJobFileName({ id: 7, name: "Build / test (1.22)" }),
+        "Build___test__1.22_",
+      );
+    },
+  );
+
+  for (const status of [401, 403]) {
+    await t.test(
+      `downloadLogs rethrows ${status} auth errors instead of reporting success`,
+      async () => {
+        const mockOctokit = {
+          paginate: async () => [
+            { id: 21, name: "job", conclusion: "failure" },
+          ],
+          rest: {
+            actions: {
+              downloadJobLogsForWorkflowRun: async () => {
+                throw authError(status);
+              },
+            },
+          },
+        };
+        const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ci-auth-"));
+        try {
+          await assert.rejects(
+            downloadLogs({
+              octokit: mockOctokit,
+              owner: "o",
+              repo: "r",
+              runId: 1,
+              outputDir: tempDir,
+            }),
+            (err) => err.status === status && /job 21/.test(err.message),
+          );
+        } finally {
+          await fsp.rm(tempDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    await t.test(`getFailedLog rethrows ${status} auth errors`, async () => {
+      const mockOctokit = {
+        rest: {
+          actions: {
+            getWorkflowRun: async () => ({ data: { id: 1 } }),
+            listJobsForWorkflowRun: async () => ({
+              data: { jobs: [{ id: 31, name: "j", conclusion: "failure" }] },
+            }),
+            downloadJobLogsForWorkflowRun: async () => {
+              throw authError(status);
+            },
+          },
+        },
+      };
+      await assert.rejects(
+        getFailedLog({ octokit: mockOctokit, owner: "o", repo: "r", runId: 1 }),
+        (err) => err.status === status,
+      );
+    });
+  }
+
+  await t.test(
+    "downloadLogs and getFailedLog skip logs that are not yet available (404/410)",
+    async () => {
+      let call = 0;
+      const mockOctokit = {
+        paginate: async () => [
+          { id: 41, name: "gone", conclusion: "cancelled" },
+          { id: 42, name: "pending", conclusion: null, status: "in_progress" },
+          { id: 43, name: "ok", conclusion: "failure" },
+        ],
+        rest: {
+          actions: {
+            getWorkflowRun: async () => ({ data: { id: 1 } }),
+            downloadJobLogsForWorkflowRun: async ({ job_id }) => {
+              call++;
+              if (job_id === 41) {
+                throw authError(410);
+              }
+              if (job_id === 42) {
+                throw authError(404);
+              }
+              return { data: "Error: boom" };
+            },
+          },
+        },
+      };
+      const tempDir = await fsp.mkdtemp(
+        path.join(os.tmpdir(), "ci-unavailable-"),
+      );
+      try {
+        const result = await downloadLogs({
+          octokit: mockOctokit,
+          owner: "o",
+          repo: "r",
+          runId: 1,
+          outputDir: tempDir,
+        });
+        assert.strictEqual(result.jobsCount, 1);
+        assert.deepStrictEqual(result.skippedJobIds, [41, 42]);
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+      const { failedJobs } = await getFailedLog({
+        octokit: mockOctokit,
+        owner: "o",
+        repo: "r",
+        runId: 1,
+      });
+      assert.deepStrictEqual(
+        failedJobs.map((f) => f.job.id),
+        [41, 42, 43],
+      );
+      assert.strictEqual(failedJobs[2].errorLines.length, 1);
+      assert.ok(call >= 6);
+    },
+  );
+
+  await t.test("getFailedLog includes cancelled jobs", async () => {
+    const mockOctokit = {
+      rest: {
+        actions: {
+          getWorkflowRun: async () => ({ data: { id: 1 } }),
+          listJobsForWorkflowRun: async () => ({
+            data: {
+              jobs: [
+                {
+                  id: 51,
+                  name: "matrix-b",
+                  conclusion: "cancelled",
+                  status: "completed",
+                },
+              ],
+            },
+          }),
+          downloadJobLogsForWorkflowRun: async () => ({
+            data: "Error: The operation was canceled.",
+          }),
+        },
+      },
+    };
+    const { failedJobs } = await getFailedLog({
+      octokit: mockOctokit,
+      owner: "o",
+      repo: "r",
+      runId: 1,
+    });
+    assert.strictEqual(failedJobs.length, 1);
+    assert.strictEqual(failedJobs[0].job.id, 51);
+  });
+
+  await t.test("parseFailedLogArgs rejects partially numeric run IDs", () => {
+    assert.throws(
+      () => parseFailedLogArgs(["--run", "123abc"]),
+      /Invalid value for --run: '123abc'/,
+    );
+    assert.throws(
+      () => parseFailedLogArgs(["-r=12.5"]),
+      /Invalid value for -r/,
+    );
+    assert.throws(() => parseFailedLogArgs(["--run-id", "0"]), /Invalid value/);
+    assert.deepStrictEqual(parseFailedLogArgs(["--run", "#456"]), {
+      runId: 456,
+      targetBranch: undefined,
+    });
+    assert.deepStrictEqual(parseFailedLogArgs(["--run-id=789"]), {
+      runId: 789,
+      targetBranch: undefined,
+    });
+    // A non-numeric positional is a branch name, not a truncated run ID.
+    assert.deepStrictEqual(parseFailedLogArgs(["123abc"]), {
+      runId: null,
+      targetBranch: "123abc",
+    });
+  });
+
+  await t.test("parsePositiveInt validates the whole string", () => {
+    assert.strictEqual(parsePositiveInt("123"), 123);
+    assert.strictEqual(parsePositiveInt("123abc"), null);
+    assert.strictEqual(parsePositiveInt("1e3"), null);
+    assert.strictEqual(parsePositiveInt("#5"), null);
+    assert.strictEqual(parsePositiveInt("#5", { allowHash: true }), 5);
+    assert.strictEqual(parseRunId("#42"), 42);
+  });
+
+  await t.test(
+    "searchLogs streams large files line by line with correct line numbers",
+    async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ci-stream-"));
+      try {
+        const lines = [];
+        for (let i = 1; i <= 50000; i++) {
+          lines.push(i === 49999 ? "FATAL: disk full" : `info line ${i}`);
+        }
+        await fsp.writeFile(path.join(tempDir, "big.log"), lines.join("\r\n"));
+        const matches = await searchLogs({
+          logsDir: tempDir,
+          pattern: "fatal",
+          limit: 10,
+        });
+        assert.deepStrictEqual(matches, [
+          { file: "big.log", line: 49999, text: "FATAL: disk full" },
+        ]);
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "searchLogs reads files through streams, not readFile",
+    async () => {
+      const source = await fsp.readFile(
+        new URL("../scripts/search_logs.js", import.meta.url),
+        "utf8",
+      );
+      assert.match(source, /createReadStream/);
+      assert.doesNotMatch(source, /fs\.readFile\(/);
+    },
+  );
+});
+
+test("github-ci skill - every script prints --help, including through the .agents symlink", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const fsp = await import("node:fs/promises");
+  const { fileURLToPath } = await import("node:url");
+  const scriptsDir = fileURLToPath(new URL("../scripts/", import.meta.url));
+  const repoRoot = path.resolve(scriptsDir, "..", "..", "..", "..");
+  const agentsScriptsDir = path.join(
+    repoRoot,
+    ".agents",
+    "skills",
+    "github-ci",
+    "scripts",
+  );
+  let hasAgents = false;
+  try {
+    await fsp.access(agentsScriptsDir);
+    hasAgents = true;
+  } catch {
+    hasAgents = false;
+  }
+  const scripts = (await fsp.readdir(scriptsDir)).filter((f) =>
+    f.endsWith(".js"),
+  );
+  for (const script of scripts) {
+    for (const flag of ["--help", "-h"]) {
+      await t.test(`${script} ${flag}`, () => {
+        const out = execFileSync(
+          process.execPath,
+          [path.join(scriptsDir, script), flag],
+          { encoding: "utf8" },
+        );
+        assert.match(out, /Usage:/);
+        if (hasAgents) {
+          const viaLink = execFileSync(
+            process.execPath,
+            [path.join(agentsScriptsDir, script), flag],
+            {
+              encoding: "utf8",
+            },
+          );
+          assert.match(viaLink, /Usage:/);
+        }
+      });
+    }
+  }
 });

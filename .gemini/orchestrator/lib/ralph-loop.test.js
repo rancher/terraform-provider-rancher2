@@ -1,4 +1,7 @@
 import assert from "node:assert";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -635,15 +638,27 @@ test("captureGitState mock execution", async (t) => {
         return { stdout: massiveDiff };
       };
 
-      const state = await captureGitState({
-        repoRoot: process.cwd(),
-        stageBeforeIteration: false,
-        execFn: mockExec,
-      });
+      const tmpRoot = await fs.mkdtemp(
+        path.join(os.tmpdir(), "ralph-diff-spill-"),
+      );
+      try {
+        const state = await captureGitState({
+          repoRoot: tmpRoot,
+          stageBeforeIteration: false,
+          execFn: mockExec,
+        });
 
-      assert.ok(state.diff.includes("Git diff truncated"));
-      assert.ok(state.diff.includes(".gemini/tmp/staged-review.diff"));
-      assert.strictEqual(state.rawDiff, massiveDiff);
+        assert.ok(state.diff.includes("Git diff truncated"));
+        assert.ok(state.diff.includes(".gemini/tmp/staged-review.diff"));
+        assert.strictEqual(state.rawDiff, massiveDiff);
+        const written = await fs.readFile(
+          path.join(tmpRoot, ".gemini", "tmp", "staged-review.diff"),
+          "utf8",
+        );
+        assert.strictEqual(written, massiveDiff);
+      } finally {
+        await fs.rm(tmpRoot, { recursive: true, force: true });
+      }
     },
   );
 
@@ -703,18 +718,51 @@ test("formatValidationSpillover spillover behavior", async (t) => {
         stderr: massiveStderr,
       };
 
-      const formatted = await formatValidationSpillover(
-        validationResult,
-        process.cwd(),
-        500,
+      const tmpRoot = await fs.mkdtemp(
+        path.join(os.tmpdir(), "ralph-validation-spill-"),
       );
+      try {
+        const formatted = await formatValidationSpillover(
+          validationResult,
+          tmpRoot,
+          500,
+        );
 
-      assert.ok(formatted.stdout.includes("Output truncated"));
-      assert.ok(formatted.stdout.includes(".gemini/tmp/validation-stdout.log"));
-      assert.ok(formatted.stderr.includes("Output truncated"));
-      assert.ok(formatted.stderr.includes(".gemini/tmp/validation-stderr.log"));
-      assert.strictEqual(formatted.rawStdout, massiveStdout);
-      assert.strictEqual(formatted.rawStderr, massiveStderr);
+        assert.ok(formatted.stdout.includes("Output truncated"));
+        assert.ok(
+          formatted.stdout.includes(".gemini/tmp/validation-stdout.log"),
+        );
+        assert.ok(formatted.stderr.includes("Output truncated"));
+        assert.ok(
+          formatted.stderr.includes(".gemini/tmp/validation-stderr.log"),
+        );
+        assert.strictEqual(formatted.rawStdout, massiveStdout);
+        assert.strictEqual(formatted.rawStderr, massiveStderr);
+      } finally {
+        await fs.rm(tmpRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "never nests .gemini/.gemini when the root is the .gemini directory itself",
+    async () => {
+      const tmpRoot = await fs.mkdtemp(
+        path.join(os.tmpdir(), "ralph-nested-spill-"),
+      );
+      const geminiDir = path.join(tmpRoot, ".gemini");
+      await fs.mkdir(geminiDir, { recursive: true });
+      try {
+        await formatValidationSpillover(
+          { success: false, stdout: "x".repeat(2000), stderr: "" },
+          geminiDir,
+          500,
+        );
+        await fs.access(path.join(geminiDir, "tmp", "validation-stdout.log"));
+        await assert.rejects(fs.access(path.join(geminiDir, ".gemini")));
+      } finally {
+        await fs.rm(tmpRoot, { recursive: true, force: true });
+      }
     },
   );
 

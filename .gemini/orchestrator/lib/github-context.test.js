@@ -50,3 +50,48 @@ test("github-context - getPRComments", async (t) => {
     },
   );
 });
+
+test("github-context - repo-root script path and nullish PR targets", async (t) => {
+  for (const value of [null, undefined, ""]) {
+    await t.test(
+      `maps ${JSON.stringify(value) ?? "undefined"} to "current"`,
+      async () => {
+        let capturedArgs = null;
+        t.mock.method(sys, "execFileAsync", async (cmd, args) => {
+          capturedArgs = args;
+          return { stdout: "" };
+        });
+        await getPRComments(value, { repoRoot: "/repo" });
+        assert.strictEqual(capturedArgs[1], "current");
+      },
+    );
+  }
+
+  await t.test("passes numeric PR targets as strings", async () => {
+    let capturedArgs = null;
+    t.mock.method(sys, "execFileAsync", async (cmd, args) => {
+      capturedArgs = args;
+      return { stdout: "" };
+    });
+    await getPRComments(2719, { repoRoot: "/repo" });
+    assert.strictEqual(capturedArgs[1], "2719");
+  });
+
+  await t.test(
+    "resolves the skill script from the repo root and runs there, not process.cwd()",
+    async () => {
+      let captured = null;
+      t.mock.method(sys, "getRepoRoot", async () => "/resolved/root");
+      t.mock.method(sys, "execFileAsync", async (cmd, args, options) => {
+        captured = { args, options };
+        return { stdout: "" };
+      });
+      await getPRComments("current");
+      assert.strictEqual(
+        captured.args[0],
+        "/resolved/root/.gemini/skills/github-pr/scripts/read_comments.js",
+      );
+      assert.strictEqual(captured.options.cwd, "/resolved/root");
+    },
+  );
+});

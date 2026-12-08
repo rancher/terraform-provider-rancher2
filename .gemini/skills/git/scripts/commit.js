@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import fs from "node:fs/promises";
-import path from "node:path";
 import { promisify } from "node:util";
 import { simpleGit } from "simple-git";
+import {
+  DEFAULT_PRODUCT_ROOTS,
+  fileAffectsProduct,
+  resolveProductRoots,
+} from "./product-roots.js";
 import { pushBranch } from "./push.js";
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PRODUCT_ROOTS = ["internal/"];
+export { DEFAULT_PRODUCT_ROOTS, fileAffectsProduct };
 
 const CONVENTIONAL_COMMIT_REGEX =
   /^(refactor|feat|fix|docs|test|build|ci|chore|env|dev)(?:\([^)]+\))?(!?): .+/i;
@@ -28,53 +31,14 @@ export async function getRepoRoot(git = simpleGit()) {
 }
 
 /**
- * Loads configured product path roots from .gemini/settings.json, falling back to DEFAULT_PRODUCT_ROOTS.
+ * Resolves product path roots for commit validation: `project.productPaths` in
+ * .gemini/settings.json first, then Go source layout detection, then
+ * DEFAULT_PRODUCT_ROOTS. See product-roots.js.
  * @param {string} [repoRoot] - Repository root directory
  * @returns {Promise<Array<string>>}
  */
 export async function getProductRoots(repoRoot = null) {
-  try {
-    const root = repoRoot || process.cwd();
-    const settingsPath = path.join(root, ".gemini/settings.json");
-    const content = await fs.readFile(settingsPath, "utf8");
-    const parsed = JSON.parse(content);
-    if (
-      Array.isArray(parsed?.project?.productPaths) &&
-      parsed.project.productPaths.length > 0
-    ) {
-      return parsed.project.productPaths;
-    }
-  } catch {
-    // Fallback if settings file is missing or unparseable
-  }
-  return DEFAULT_PRODUCT_ROOTS;
-}
-
-/**
- * Checks whether a relative file path belongs to product code.
- * @param {string} filePath - Path to evaluate
- * @param {Array<string>} [productRoots] - Product directory roots
- * @returns {boolean}
- */
-export function fileAffectsProduct(
-  filePath,
-  productRoots = DEFAULT_PRODUCT_ROOTS,
-) {
-  if (!filePath) {
-    return false;
-  }
-  const normalized = filePath.replace(/^[./]+/, "");
-  for (const root of productRoots) {
-    const cleanRoot = root.replace(/^[./]+/, "");
-    const dirRoot = cleanRoot.endsWith("/") ? cleanRoot : `${cleanRoot}/`;
-    if (
-      normalized === cleanRoot.replace(/\/+$/, "") ||
-      normalized.startsWith(dirRoot)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return resolveProductRoots(repoRoot || (await getRepoRoot())).roots;
 }
 
 /**

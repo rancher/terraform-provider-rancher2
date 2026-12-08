@@ -304,3 +304,34 @@ test("isFileInReviewScope review scope filtering", async (t) => {
     },
   );
 });
+
+test("runQAPipeline runs every command from the repository root", async (t) => {
+  await t.test(
+    "defaults cwd to the git repository root, not the caller cwd",
+    async () => {
+      const { getRepoRoot } = await import("./utils.js");
+      const expectedRoot = await getRepoRoot();
+      const seen = [];
+      const mockExec = async (cmd, opts) => {
+        seen.push(opts?.cwd);
+        return { stdout: "", stderr: "" };
+      };
+      await runQAPipeline({ fix: true, execFn: mockExec });
+      assert.strictEqual(seen.length, 3);
+      assert.ok(seen.every((cwd) => cwd === expectedRoot));
+    },
+  );
+
+  await t.test(
+    "honors an explicit cwd override for fixer and validators",
+    async () => {
+      const seen = [];
+      const mockExec = async (cmd, opts) => {
+        seen.push(opts?.cwd);
+        return { stdout: "", stderr: "" };
+      };
+      await runQAPipeline({ fix: true, execFn: mockExec, cwd: "/some/repo" });
+      assert.deepStrictEqual(seen, ["/some/repo", "/some/repo", "/some/repo"]);
+    },
+  );
+});

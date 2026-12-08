@@ -161,19 +161,19 @@ export async function readComments({
     reviewThreads.length = 0;
     const restReviewComments = octokit.paginate
       ? await octokit.paginate(octokit.rest.pulls.listReviewComments, {
+        owner,
+        repo,
+        pull_number: numericPrNumber,
+        per_page: 100,
+      })
+      : (
+        await octokit.rest.pulls.listReviewComments({
           owner,
           repo,
           pull_number: numericPrNumber,
           per_page: 100,
         })
-      : (
-          await octokit.rest.pulls.listReviewComments({
-            owner,
-            repo,
-            pull_number: numericPrNumber,
-            per_page: 100,
-          })
-        ).data || [];
+      ).data || [];
 
     for (const c of restReviewComments) {
       reviewThreads.push({

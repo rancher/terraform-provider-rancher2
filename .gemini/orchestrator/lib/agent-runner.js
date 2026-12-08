@@ -15,6 +15,7 @@ import {
   TurnTracker,
 } from "./turn-accounting.js";
 import {
+  getGeminiTmpDir,
   getRepoRoot,
   loadWorkspaceSkillsContext,
   renderProseCard,
@@ -254,7 +255,7 @@ export async function initializeAgentRunner() {
   }
   initPromise = (async () => {
     repoRoot = await getRepoRoot();
-    const logDir = path.join(repoRoot, ".gemini", "tmp");
+    const logDir = getGeminiTmpDir(repoRoot);
     await fsPromises.mkdir(logDir, { recursive: true });
     const logPath = path.join(logDir, "orchestrator.log");
     logStream = fs.createWriteStream(logPath, { flags: "a" });
@@ -695,10 +696,10 @@ export async function runAgentSession({
       const maxTurns = hasTurnOverride
         ? parsedTurnsOverride
         : getMaxTurnsForModel(currentModel, {
-            pro: MODEL_PRO,
-            flash: MODEL_FLASH,
-            flash_lite: MODEL_FLASH_LITE,
-          });
+          pro: MODEL_PRO,
+          flash: MODEL_FLASH,
+          flash_lite: MODEL_FLASH_LITE,
+        });
       console.log(
         `\n[Initializing Gemini SDK Agentic Session] (Model: ${currentModel}, Max Turns: ${maxTurns})...`,
       );

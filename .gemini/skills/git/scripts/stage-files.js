@@ -58,7 +58,8 @@ export async function stageFiles({
   );
 
   try {
-    await git.add(targets);
+    // `--` ends option parsing so paths beginning with `-` are never read as git flags.
+    await git.raw(["add", "--", ...targets]);
   } catch (err) {
     if (err.message && err.message.includes("did not match any files")) {
       const existing = [];
@@ -81,7 +82,7 @@ export async function stageFiles({
         }),
       );
       if (existing.length > 0) {
-        await git.add(existing);
+        await git.raw(["add", "--", ...existing]);
       }
       if (missing.length > 0) {
         await git.raw(["rm", "--ignore-unmatch", "--", ...missing]);
@@ -94,10 +95,29 @@ export async function stageFiles({
 }
 
 /**
+ * Parses stage-files.js CLI arguments. Everything after the first `--` is a
+ * path, even when it looks like a flag (e.g. a file literally named `-A`).
+ * @param {Array<string>} args
+ * @returns {{files: Array<string>, all: boolean, includeUntracked: boolean}}
+ */
+export function parseStageArgs(args = []) {
+  const sep = args.indexOf("--");
+  const opts = sep === -1 ? args : args.slice(0, sep);
+  const trailing = sep === -1 ? [] : args.slice(sep + 1);
+  const flags = new Set(["--all", "-A", "--include-untracked", "-u"]);
+  return {
+    all: opts.includes("--all") || opts.includes("-A"),
+    includeUntracked:
+      opts.includes("--include-untracked") || opts.includes("-u"),
+    files: [...opts.filter((a) => !flags.has(a)), ...trailing],
+  };
+}
+
+/**
  * Prints help and usage information.
  */
 export function printHelp() {
-  console.log(`Usage: stage-files.js <file1> [file2...] | --all | --include-untracked
+  console.log(`Usage: stage-files.js [--] <file1> [file2...] | --all | --include-untracked
 
 Stages files safely in the git index while enforcing .aiexclude policy checks.
 
@@ -105,12 +125,15 @@ Options:
   -A, --all              Stage modified and deleted files
   -u, --include-untracked Include untracked files
   -h, --help             Show this help message
+  --                     Treat every following argument as a path
 `);
 }
 
 async function main() {
   const rawArgs = process.argv.slice(2);
-  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
+  const sep = rawArgs.indexOf("--");
+  const optionArgs = sep === -1 ? rawArgs : rawArgs.slice(0, sep);
+  if (optionArgs.includes("-h") || optionArgs.includes("--help")) {
     printHelp();
     process.exit(0);
   }
@@ -123,17 +146,7 @@ async function main() {
     process.exit(1);
   }
 
-  const all = args.includes("--all") || args.includes("-A");
-  const includeUntracked =
-    args.includes("--include-untracked") || args.includes("-u");
-  const files = args.filter(
-    (a) =>
-      a !== "--all" &&
-      a !== "-A" &&
-      a !== "--include-untracked" &&
-      a !== "-u" &&
-      a !== "--",
-  );
+  const { files, all, includeUntracked } = parseStageArgs(args);
 
   try {
     const staged = await stageFiles({ files, all, includeUntracked });

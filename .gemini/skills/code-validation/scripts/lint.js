@@ -1,8 +1,14 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { fileExists, getRepoRoot, runCommand } from "./utils.js";
+import {
+  fileExists,
+  getRepoRoot,
+  isMainModule,
+  makeTargetExists,
+  resolveNodeBin,
+  runCommand,
+} from "./utils.js";
 
 export const SUPPORTED_MODES = [
   "all",
@@ -377,84 +383,100 @@ export async function runLint({
 
   let result;
   switch (mode) {
-    case "golangci-lint": {
-      const hasGo = await fileExists(path.join(workingDir, "go.mod"));
-      if (!hasGo) {
-        return {
-          success: true,
-          code: 0,
-          stdout: `Skipping golangci-lint: no go.mod found in '${workingDir}'`,
-          stderr: "",
-          mode,
-          fix,
-        };
-      }
-      result = await commandRunner(
-        "golangci-lint",
-        fix ? ["run", "--fix"] : ["run"],
-        { cwd: workingDir, stdio },
-      );
-      break;
+  case "golangci-lint": {
+    const hasGo = await fileExists(path.join(workingDir, "go.mod"));
+    if (!hasGo) {
+      return {
+        success: true,
+        code: 0,
+        stdout: `Skipping golangci-lint: no go.mod found in '${workingDir}'`,
+        stderr: "",
+        mode,
+        fix,
+      };
     }
-    case "eslint":
+    result = await commandRunner(
+      "golangci-lint",
+      fix ? ["run", "--fix"] : ["run"],
+      { cwd: workingDir, stdio },
+    );
+    break;
+  }
+  case "eslint":
+    // Prefer the repository's own `lint-scripts` target; downstream repos that do not
+    // define it get a direct ESLint run against their own config.
+    if (
+      !fix &&
+        (await makeTargetExists("lint-scripts", {
+          cwd: workingDir,
+          commandRunner,
+        }))
+    ) {
       result = await commandRunner("make", ["lint-scripts"], {
         cwd: workingDir,
         stdio,
       });
-      break;
-    case "prettier":
-      result = await commandRunner(
-        "prettier",
-        fix ? ["--write", "."] : ["--check", "."],
-        { cwd: workingDir, stdio },
-      );
-      break;
-    case "shfmt":
-      result = await commandRunner("shfmt", fix ? ["-w", "."] : ["-d", "."], {
+    } else {
+      const eslintBin = await resolveNodeBin("eslint", workingDir);
+      result = await commandRunner(eslintBin, fix ? ["--fix", "."] : ["."], {
         cwd: workingDir,
         stdio,
       });
-      break;
-    case "cspell":
-      result = await commandRunner(
-        "cspell",
-        ["lint", "--no-progress", "**/*"],
-        { cwd: workingDir, stdio },
-      );
-      break;
-    case "gitleaks":
-      result = await commandRunner(
-        "gitleaks",
-        ["detect", "--no-banner", "-v", "--no-git"],
-        { cwd: workingDir, stdio },
-      );
-      break;
-    case "markdownlint":
-      result = await commandRunner(
-        "markdownlint",
-        ["**/*.md", "--ignore", "node_modules"],
-        { cwd: workingDir, stdio },
-      );
-      break;
-    case "actionlint":
-      result = await commandRunner("actionlint", [], {
-        cwd: workingDir,
-        stdio,
-      });
-      break;
-    case "terraform":
-      result = await commandRunner("terraform", ["fmt", fix ? "." : "-check"], {
-        cwd: workingDir,
-        stdio,
-      });
-      break;
-    default:
-      result = await commandRunner(
-        "make",
-        [mode === "all" ? "lint" : `lint-${mode}`],
-        { cwd: workingDir, stdio },
-      );
-      break;
+    }
+    break;
+  case "prettier":
+    result = await commandRunner(
+      "prettier",
+      fix ? ["--write", "."] : ["--check", "."],
+      { cwd: workingDir, stdio },
+    );
+    break;
+  case "shfmt":
+    result = await commandRunner("shfmt", fix ? ["-w", "."] : ["-d", "."], {
+      cwd: workingDir,
+      stdio,
+    });
+    break;
+  case "cspell":
+    result = await commandRunner(
+      "cspell",
+      ["lint", "--no-progress", "**/*"],
+      { cwd: workingDir, stdio },
+    );
+    break;
+  case "gitleaks":
+    result = await commandRunner(
+      "gitleaks",
+      ["detect", "--no-banner", "-v", "--no-git"],
+      { cwd: workingDir, stdio },
+    );
+    break;
+  case "markdownlint":
+    result = await commandRunner(
+      "markdownlint",
+      ["**/*.md", "--ignore", "node_modules"],
+      { cwd: workingDir, stdio },
+    );
+    break;
+  case "actionlint":
+    result = await commandRunner("actionlint", [], {
+      cwd: workingDir,
+      stdio,
+    });
+    break;
+  case "terraform":
+    result = await commandRunner("terraform", ["fmt", fix ? "." : "-check"], {
+      cwd: workingDir,
+      stdio,
+    });
+    break;
+  default:
+    result = await commandRunner(
+      "make",
+      [mode === "all" ? "lint" : `lint-${mode}`],
+      { cwd: workingDir, stdio },
+    );
+    break;
   }
 
   return {
@@ -499,10 +521,7 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
-) {
+if (isMainModule(import.meta.url)) {
   main().catch((err) => {
     console.error(`❌ Fatal error in lint runner: ${err?.message || err}`);
     process.exit(1);

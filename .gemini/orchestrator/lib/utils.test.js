@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   formatToolAction,
+  getGeminiTmpDir,
   getRepoRoot,
   getSkillsFingerprint,
   loadWorkspaceSkillsContext,
@@ -1003,6 +1004,29 @@ test("loadWorkspaceSkillsContext discovery and formatting", async (t) => {
       const first = await loadWorkspaceSkillsContext();
       const second = await loadWorkspaceSkillsContext();
       assert.strictEqual(first, second);
+    },
+  );
+});
+
+test("getGeminiTmpDir never nests .gemini/.gemini", async (t) => {
+  await t.test("appends .gemini/tmp to a normal repo root", () => {
+    assert.strictEqual(
+      getGeminiTmpDir("/repo"),
+      path.join("/repo", ".gemini", "tmp"),
+    );
+  });
+
+  await t.test(
+    "uses <root>/tmp when the root is the .gemini directory itself",
+    () => {
+      assert.strictEqual(
+        getGeminiTmpDir("/repo/.gemini"),
+        path.join("/repo", ".gemini", "tmp"),
+      );
+      assert.strictEqual(
+        getGeminiTmpDir("/repo/.gemini/"),
+        path.join("/repo", ".gemini", "tmp"),
+      );
     },
   );
 });

@@ -2,7 +2,9 @@ import assert from "node:assert";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath, URL } from "node:url";
 
 import {
   parseFormatArgs,
@@ -21,11 +23,18 @@ import {
 } from "../scripts/lint.js";
 import { parseReviewArgs, runReview } from "../scripts/review.js";
 import {
+  findSuiteTestFiles,
   parseTestArgs,
   runTest,
   SUPPORTED_MODES as TEST_MODES,
 } from "../scripts/test.js";
-import { getRepoRoot, runCommand } from "../scripts/utils.js";
+import {
+  getRepoRoot,
+  isMainModule,
+  makeTargetExists,
+  resolveNodeBin,
+  runCommand,
+} from "../scripts/utils.js";
 import {
   formatSummary,
   parseValidateArgs,
@@ -95,10 +104,10 @@ function createFakeMake(rules) {
       return recipe.success
         ? null
         : {
-            success: false,
-            code: 2,
-            stderr: recipe.stderr || `make: *** [${name}] Error 1`,
-          };
+          success: false,
+          code: 2,
+          stderr: recipe.stderr || `make: *** [${name}] Error 1`,
+        };
     };
 
     for (const goal of goals) {
@@ -656,11 +665,13 @@ test("code-validation skill - execution integration", async (t) => {
       return { success: true, code: 0, stdout: "tests passed", stderr: "" };
     };
     const res = await runTest({ mode: "unit", commandRunner: mockRunner });
+    const runs = executed.filter((e) => e.args[0] !== "-n");
     assert.strictEqual(res.mode, "unit");
     assert.strictEqual(res.success, true);
     assert.strictEqual(res.stdout, "tests passed");
-    assert.strictEqual(executed[0].cmd, "make");
-    assert.deepStrictEqual(executed[0].args, ["unit"]);
+    assert.strictEqual(runs.length, 1);
+    assert.strictEqual(runs[0].cmd, "make");
+    assert.deepStrictEqual(runs[0].args, ["unit"]);
   });
 
   await t.test("runTest mode acc delegates to make acc", async () => {
@@ -670,10 +681,11 @@ test("code-validation skill - execution integration", async (t) => {
       return { success: true, code: 0, stdout: "acc tests passed", stderr: "" };
     };
     const res = await runTest({ mode: "acc", commandRunner: mockRunner });
+    const runs = executed.filter((e) => e.args[0] !== "-n");
     assert.strictEqual(res.mode, "acc");
     assert.strictEqual(res.success, true);
-    assert.strictEqual(executed[0].cmd, "make");
-    assert.deepStrictEqual(executed[0].args, ["acc"]);
+    assert.strictEqual(runs[0].cmd, "make");
+    assert.deepStrictEqual(runs[0].args, ["acc"]);
   });
 
   await t.test(
@@ -1709,4 +1721,371 @@ test("code-validation skill - review.js and orchestrator CLI parsing", async (t)
     assert.strictEqual(swallowGuardOpts.nonInteractive, true);
     assert.strictEqual(swallowGuardOpts.noCommit, true);
   });
+});
+
+/**
+ * Command runner that emulates `make -n <target>` against a fixed set of defined targets,
+ * records every invocation, and treats all other commands as successful.
+ */
+function makeTargetRunner(defined) {
+  const calls = [];
+  const runner = async (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    if (cmd === "make" && args[0] === "-n") {
+      return defined.includes(args[1])
+        ? { success: true, code: 0, stdout: "", stderr: "" }
+        : {
+          success: false,
+          code: 2,
+          stdout: "",
+          stderr: `make: *** No rule to make target '${args[1]}'.  Stop.`,
+        };
+    }
+    return { success: true, code: 0, stdout: "", stderr: "" };
+  };
+  return {
+    runner,
+    calls,
+    runs: () => calls.filter((c) => !(c.cmd === "make" && c.args[0] === "-n")),
+  };
+}
+
+async function withTempRepo(files, fn) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cv-repo-"));
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+      await fs.writeFile(path.join(dir, rel), content);
+    }
+    return await fn(dir);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("code-validation skill - downstream layout support", async (t) => {
+  await t.test(
+    "makeTargetExists distinguishes defined and missing targets",
+    async () => {
+      const { runner } = makeTargetRunner(["testacc"]);
+      assert.strictEqual(
+        await makeTargetExists("testacc", { cwd: "/x", commandRunner: runner }),
+        true,
+      );
+      assert.strictEqual(
+        await makeTargetExists("acc", { cwd: "/x", commandRunner: runner }),
+        false,
+      );
+    },
+  );
+
+  await t.test("makeTargetExists works against a real makefile", async () => {
+    await withTempRepo(
+      { GNUmakefile: "testacc:\n\t@echo acc\n" },
+      async (dir) => {
+        assert.strictEqual(
+          await makeTargetExists("testacc", { cwd: dir }),
+          true,
+        );
+        assert.strictEqual(
+          await makeTargetExists("lint-scripts", { cwd: dir }),
+          false,
+        );
+      },
+    );
+  });
+
+  await t.test(
+    "unit falls back to make test when the unit target is missing",
+    async () => {
+      const { runner, runs } = makeTargetRunner(["test"]);
+      const res = await runTest({
+        mode: "unit",
+        cwd: "/x",
+        commandRunner: runner,
+      });
+      assert.strictEqual(res.success, true);
+      assert.deepStrictEqual(
+        runs().map((c) => c.args),
+        [["test"]],
+      );
+    },
+  );
+
+  await t.test(
+    "acc falls back to make testacc when the acc target is missing",
+    async () => {
+      const { runner, runs } = makeTargetRunner(["testacc"]);
+      await runTest({ mode: "acc", cwd: "/x", commandRunner: runner });
+      assert.deepStrictEqual(
+        runs().map((c) => c.args),
+        [["testacc"]],
+      );
+    },
+  );
+
+  await t.test("compile falls back to make build", async () => {
+    const { runner, runs } = makeTargetRunner(["build"]);
+    await runTest({ mode: "compile", cwd: "/x", commandRunner: runner });
+    assert.deepStrictEqual(
+      runs().map((c) => c.args),
+      [["build"]],
+    );
+  });
+
+  await t.test(
+    "workflow-scripts finds tests directly in .github/workflows/scripts and in tests/",
+    async () => {
+      await withTempRepo(
+        {
+          ".github/workflows/scripts/check.test.js": "",
+          ".github/workflows/scripts/tests/nested.test.js": "",
+          ".github/workflows/scripts/check.js": "",
+        },
+        async (dir) => {
+          const files = await findSuiteTestFiles("workflow-scripts", dir);
+          assert.deepStrictEqual(
+            files.map((p) => path.relative(dir, p)).sort(),
+            [
+              ".github/workflows/scripts/check.test.js",
+              ".github/workflows/scripts/tests/nested.test.js",
+            ],
+          );
+          const { runner, runs } = makeTargetRunner([]);
+          const res = await runTest({
+            mode: "workflow-scripts",
+            cwd: dir,
+            commandRunner: runner,
+          });
+          assert.strictEqual(res.success, true);
+          assert.strictEqual(runs()[0].cmd, process.execPath);
+          assert.strictEqual(runs()[0].args.length, 3);
+          assert.strictEqual(runs()[0].opts.cwd, dir);
+        },
+      );
+    },
+  );
+
+  await t.test("release-scripts runs scripts/tests/*.test.js", async () => {
+    await withTempRepo(
+      { "scripts/tests/release.test.js": "", "scripts/release.js": "" },
+      async (dir) => {
+        assert.ok(TEST_MODES.includes("release-scripts"));
+        const { runner, runs } = makeTargetRunner([]);
+        const res = await runTest({
+          mode: "release-scripts",
+          cwd: dir,
+          commandRunner: runner,
+        });
+        assert.strictEqual(res.success, true);
+        assert.deepStrictEqual(runs()[0].args, [
+          "--test",
+          path.join(dir, "scripts/tests/release.test.js"),
+        ]);
+      },
+    );
+  });
+
+  await t.test(
+    "release-scripts reports a clear error when no tests exist",
+    async () => {
+      await withTempRepo({}, async (dir) => {
+        const { runner } = makeTargetRunner([]);
+        const res = await runTest({
+          mode: "release-scripts",
+          cwd: dir,
+          commandRunner: runner,
+        });
+        assert.strictEqual(res.success, false);
+        assert.match(res.stderr, /No release script test files found/);
+      });
+    },
+  );
+
+  await t.test("all uses make test-all when defined", async () => {
+    const { runner, runs } = makeTargetRunner(["test-all"]);
+    await runTest({ mode: "all", cwd: "/x", commandRunner: runner });
+    assert.deepStrictEqual(
+      runs().map((c) => c.args),
+      [["test-all"]],
+    );
+  });
+
+  await t.test(
+    "all without test-all runs unit tests plus every script suite with tests",
+    async () => {
+      await withTempRepo(
+        {
+          ".github/workflows/scripts/check.test.js": "",
+          "scripts/tests/release.test.js": "",
+        },
+        async (dir) => {
+          const { runner, runs } = makeTargetRunner(["test", "testacc"]);
+          const res = await runTest({
+            mode: "all",
+            cwd: dir,
+            commandRunner: runner,
+          });
+          assert.strictEqual(res.success, true);
+          assert.deepStrictEqual(
+            res.steps.map((st) => st.name),
+            ["unit", "workflow-scripts", "release-scripts"],
+          );
+          assert.deepStrictEqual(runs()[0].args, ["test"]);
+        },
+      );
+    },
+  );
+
+  await t.test(
+    "all without test-all reports failure when any step fails",
+    async () => {
+      await withTempRepo(
+        { "scripts/tests/release.test.js": "" },
+        async (dir) => {
+          const runner = async (cmd, args) => {
+            if (cmd === "make" && args[0] === "-n") {
+              return {
+                success: args[1] === "test",
+                code: args[1] === "test" ? 0 : 2,
+                stdout: "",
+                stderr: "No rule to make target",
+              };
+            }
+            if (cmd === "make") {
+              return {
+                success: false,
+                code: 3,
+                stdout: "",
+                stderr: "unit failed",
+              };
+            }
+            return { success: true, code: 0, stdout: "", stderr: "" };
+          };
+          const res = await runTest({
+            mode: "all",
+            cwd: dir,
+            commandRunner: runner,
+          });
+          assert.strictEqual(res.success, false);
+          assert.strictEqual(res.code, 3);
+          assert.deepStrictEqual(
+            res.steps.map((st) => [st.name, st.success]),
+            [
+              ["unit", false],
+              ["release-scripts", true],
+            ],
+          );
+        },
+      );
+    },
+  );
+
+  await t.test(
+    "eslint mode uses make lint-scripts when the target exists",
+    async () => {
+      const { runner, runs } = makeTargetRunner(["lint-scripts"]);
+      await runLint({ mode: "eslint", cwd: "/x", commandRunner: runner });
+      assert.deepStrictEqual(runs(), [
+        { cmd: "make", args: ["lint-scripts"], opts: runs()[0].opts },
+      ]);
+    },
+  );
+
+  await t.test(
+    "eslint mode runs ESLint directly when lint-scripts is missing",
+    async () => {
+      await withTempRepo({ "node_modules/.bin/eslint": "" }, async (dir) => {
+        const { runner, runs } = makeTargetRunner([]);
+        await runLint({ mode: "eslint", cwd: dir, commandRunner: runner });
+        assert.strictEqual(
+          runs()[0].cmd,
+          path.join(dir, "node_modules/.bin/eslint"),
+        );
+        assert.deepStrictEqual(runs()[0].args, ["."]);
+        assert.strictEqual(runs()[0].opts.cwd, dir);
+
+        const fixRunner = makeTargetRunner(["lint-scripts"]);
+        await runLint({
+          mode: "eslint",
+          fix: true,
+          cwd: dir,
+          commandRunner: fixRunner.runner,
+        });
+        assert.deepStrictEqual(fixRunner.runs()[0].args, ["--fix", "."]);
+      });
+    },
+  );
+
+  await t.test("resolveNodeBin falls back to PATH lookup", async () => {
+    await withTempRepo({}, async (dir) => {
+      assert.strictEqual(await resolveNodeBin("eslint", dir), "eslint");
+    });
+  });
+});
+
+test("code-validation skill - entry points", async (t) => {
+  const scriptsDir = fileURLToPath(new URL("../scripts/", import.meta.url));
+
+  await t.test("isMainModule compares real paths", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "cv-main-"));
+    try {
+      const real = path.join(tmp, "real.js");
+      await fs.writeFile(real, "");
+      const link = path.join(tmp, "link.js");
+      await fs.symlink(real, link);
+      const realUrl = new URL(`file://${real}`).href;
+      assert.strictEqual(isMainModule(realUrl, link), true);
+      assert.strictEqual(isMainModule(realUrl, real), true);
+      assert.strictEqual(
+        isMainModule(realUrl, path.join(tmp, "other.js")),
+        false,
+      );
+      assert.strictEqual(isMainModule(realUrl, undefined), false);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  for (const script of [
+    "format.js",
+    "lint.js",
+    "review.js",
+    "test.js",
+    "validate.js",
+  ]) {
+    await t.test(
+      `${script} prints help for --help and -h, including through a symlinked directory`,
+      async () => {
+        const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "cv-help-"));
+        try {
+          const linkedDir = path.join(tmp, "scripts");
+          await fs.symlink(scriptsDir, linkedDir);
+          for (const entry of [
+            path.join(scriptsDir, script),
+            path.join(linkedDir, script),
+          ]) {
+            for (const flag of ["--help", "-h"]) {
+              const res = spawnSync(process.execPath, [entry, flag], {
+                encoding: "utf8",
+                timeout: 20000,
+              });
+              assert.strictEqual(
+                res.status,
+                0,
+                `${entry} ${flag} exited ${res.status}: ${res.stderr}`,
+              );
+              assert.match(
+                res.stdout,
+                /Usage:/,
+                `${entry} ${flag} printed no usage`,
+              );
+            }
+          }
+        } finally {
+          await fs.rm(tmp, { recursive: true, force: true });
+        }
+      },
+    );
+  }
 });

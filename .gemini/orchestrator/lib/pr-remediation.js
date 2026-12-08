@@ -395,7 +395,7 @@ Instructions & Protocols:
    - Do NOT accept suggestions by default; find the underlying cause and determine the best solution to that problem.
    - Work strictly in short iterative development loops of 2 items at a time.
    - Apply clean, idiomatic code modifications directly addressing the root-cause of the findings.
-   - Ignore any Windows-specific compatibility suggestions (POSIX is strictly out of scope).
+   - Ignore any Windows-specific compatibility suggestions (Windows is strictly out of scope; POSIX - Nix/Darwin/Linux - is the only supported target).
 2. **Deterministic Validation**:
    - Run local validation (e.g. '${process.execPath} .gemini/skills/code-validation/scripts/test.js all' and linters) to verify your changes pass cleanly.
 3. **Reply & Resolve Threads via Skills**:
