@@ -279,6 +279,38 @@ test("git-release repo-root, product detection, and commit safety", async (t) =>
   );
 
   await t.test(
+    "validateMessage checks the full message, including a BREAKING CHANGE footer",
+    async () => {
+      const { validateMessage } = await import("./git-release.js");
+      const dir = await makeRepo({ productPaths: ["internal/"] });
+      try {
+        const opts = { repoRoot: dir, files: ["docs/README.md"] };
+        assert.strictEqual(
+          (await validateMessage("dev: tweak docs", opts)).valid,
+          true,
+        );
+        const breaking = await validateMessage(
+          "dev: tweak docs\n\nBREAKING CHANGE: drops an option",
+          opts,
+        );
+        assert.strictEqual(breaking.valid, false);
+        assert.match(
+          breaking.reason,
+          /Non-product change \(outside product roots: 'internal\/'\)/,
+        );
+        const product = { repoRoot: dir, files: ["internal/a.go"] };
+        assert.strictEqual(
+          (await validateMessage("feat: x\n\nBREAKING CHANGE: y", product))
+            .valid,
+          true,
+        );
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
     "stageAndCommit allows feat for untracked new product files and uses -- for git add",
     async () => {
       const original = { ...sys };

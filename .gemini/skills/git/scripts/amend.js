@@ -195,6 +195,7 @@ export async function amendCommit({
     checkSpellingFn,
     repoRoot,
     git,
+    productRoots: roots,
   });
   if (!validation.valid) {
     throw new Error(validation.reason);

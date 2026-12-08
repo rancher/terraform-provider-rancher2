@@ -54,6 +54,12 @@ export async function closeSessionSafe(session) {
 /**
  * Sends one greeting to a model with a hard deadline covering session
  * initialization and the full streamed response. The session is always closed.
+ *
+ * On timeout the request is cancelled through the SDK's supported mechanisms:
+ * the AbortSignal passed to `sendStream` is aborted and the stream's async
+ * generator is closed via `return()`. A timed-out run is also fenced off so a
+ * stream that ignores cancellation can never start late, emit `onText` while
+ * the next model is running, or report a result.
  * @param {string} model
  * @param {object} [options]
  * @param {(model: string) => {session: Function}} [options.createAgent]
@@ -76,12 +82,20 @@ export async function exerciseModel(
   const controller = new globalThis.AbortController();
   let timeoutId;
   let session;
+  let stream;
+  let timedOut = false;
+  const closeStream = () => {
+    // Fire-and-forget: return() settles once the generator reaches its next suspension point.
+    Promise.resolve(stream?.return?.()).catch(() => {});
+  };
   const deadline = new Promise((_, reject) => {
     timeoutId = setTimeout(() => {
+      timedOut = true;
       const err = new Error(
         `Model quota exercise request timed out after ${Math.round(timeoutMs / 1000)}s.`,
       );
       controller.abort(err);
+      closeStream();
       reject(err);
     }, timeoutMs);
   });
@@ -89,17 +103,26 @@ export async function exerciseModel(
   const run = async () => {
     session = createAgent(model).session();
     await session.initialize();
+    if (timedOut) {
+      // The deadline already rejected; never open a stream for an abandoned run.
+      return "";
+    }
     const greetingPrompt = `Good morning! It is 8:00 AM. Just saying a quick hello to confirm you are awake and ready for the day!`;
     let responseText = "";
-    for await (const chunk of session.sendStream(
-      greetingPrompt,
-      controller.signal,
-    )) {
+    stream = session.sendStream(greetingPrompt, controller.signal);
+    for await (const chunk of stream) {
+      if (timedOut) {
+        // Late chunk from a stream that ignored the abort: drop it and close the generator.
+        break;
+      }
       if (chunk.type === "content") {
         const text = chunk.value || "";
         onText(text);
         responseText += text;
       }
+    }
+    if (timedOut) {
+      return "";
     }
     if (!responseText.trim()) {
       throw new Error("Received empty response from model.");

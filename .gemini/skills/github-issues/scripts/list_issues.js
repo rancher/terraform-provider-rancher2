@@ -197,19 +197,26 @@ async function resolveMilestone({ octokit, owner, repo, milestone }) {
   if (milestone === "none" || milestone === "*" || /^\d+$/.test(milestone)) {
     return milestone;
   }
-  const { data } = await octokit.rest.issues.listMilestones({
-    owner,
-    repo,
-    state: "all",
-    per_page: 100,
-  });
-  const match = (data || []).find(
-    (m) => m.title.toLowerCase() === milestone.toLowerCase(),
-  );
-  if (!match) {
-    throw new Error(`Milestone '${milestone}' not found in ${owner}/${repo}.`);
+  const wanted = milestone.toLowerCase();
+  // Page through all milestones so titles beyond the first 100 still resolve.
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const { data } = await octokit.rest.issues.listMilestones({
+      owner,
+      repo,
+      state: "all",
+      per_page: 100,
+      page,
+    });
+    const items = data || [];
+    const match = items.find((m) => (m.title || "").toLowerCase() === wanted);
+    if (match) {
+      return match.number;
+    }
+    if (items.length < 100) {
+      break;
+    }
   }
-  return match.number;
+  throw new Error(`Milestone '${milestone}' not found in ${owner}/${repo}.`);
 }
 
 /**

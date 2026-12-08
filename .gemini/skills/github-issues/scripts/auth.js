@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { Octokit } from "octokit";
 
 export const sys = {
@@ -101,6 +101,7 @@ export async function getOctokit(tokenOverride) {
   const octokit = new Octokit({ authStrategy });
 
   if (fallbackToken && primaryToken && primaryToken !== fallbackToken) {
+    // HTTP 401/403 responses (REST and GraphQL transport) are retried with the gh CLI token.
     octokit.hook.error("request", async (error, options) => {
       if (
         (error.status === 401 || error.status === 403) &&
@@ -111,9 +112,40 @@ export async function getOctokit(tokenOverride) {
       }
       throw error;
     });
+
+    // GraphQL can also reject a token inside a 200 response (e.g. FORBIDDEN for SAML
+    // enforcement or missing scopes), which the request hook never sees. Retry those too.
+    const originalGraphql = octokit.graphql;
+    const graphqlWithFallback = async (query, parameters) => {
+      try {
+        return await originalGraphql(query, parameters);
+      } catch (error) {
+        if (activeToken !== fallbackToken && isGraphqlAuthError(error)) {
+          activeToken = fallbackToken;
+          return originalGraphql(query, parameters);
+        }
+        throw error;
+      }
+    };
+    octokit.graphql = Object.assign(graphqlWithFallback, originalGraphql);
   }
 
   return octokit;
+}
+
+/**
+ * Reports whether a GraphQL error is an authorization failure carried in the response payload.
+ * @param {Error & {errors?: Array<{type?: string}>}} error
+ * @returns {boolean}
+ */
+export function isGraphqlAuthError(error) {
+  return (
+    error?.name === "GraphqlResponseError" &&
+    Array.isArray(error.errors) &&
+    error.errors.some(
+      (e) => e?.type === "FORBIDDEN" || e?.type === "UNAUTHORIZED",
+    )
+  );
 }
 
 /**
@@ -252,8 +284,10 @@ export function parseIssueRef(ref) {
     );
   }
 
+  // Anchored to the full URL so another host or a string that merely contains a GitHub path
+  // is rejected instead of silently targeting a different repository.
   const urlMatch = value.match(
-    /github\.com\/([^/\s]+)\/([^/\s]+)\/(?:issues|pull)\/(\d+)/,
+    /^https?:\/\/(?:www\.)?github\.com\/([^/\s?#]+)\/([^/\s?#]+)\/(?:issues|pull)\/(\d+)(?:[/?#]\S*)?$/i,
   );
   if (urlMatch) {
     return {
@@ -286,12 +320,12 @@ export function parseIssueRef(ref) {
  * Prints help and usage information.
  */
 export function printHelp() {
-  console.log(`Usage: auth.js [--repo owner/repo]
+  console.log(`Usage: auth.js [-R owner/repo]
 
 Verifies authentication and repository detection for GitHub issue scripts.
 
 Options:
-  --repo <owner/repo>          Explicit target repository
+  -R, --repo <owner/repo>      Explicit target repository
   -h, --help                   Show this help message
 
 Environment Variables:
@@ -300,18 +334,40 @@ Environment Variables:
 `);
 }
 
+/**
+ * Parses auth.js command-line arguments. Accepts `-R`, `--repo <value>`, and `--repo=<value>`.
+ * @param {Array<string>} argv
+ * @returns {{repo?: string, help: boolean}}
+ */
+export function parseAuthArgs(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      repo: { type: "string", short: "R" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    allowPositionals: false,
+    strict: true,
+  });
+  return { repo: values.repo, help: values.help };
+}
+
 async function main() {
-  const args = process.argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
+  let options;
+  try {
+    options = parseAuthArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    printHelp();
+    process.exit(1);
+  }
+  if (options.help) {
     printHelp();
     process.exit(0);
   }
 
-  const repoIdx = args.indexOf("--repo");
-  const repoOverride = repoIdx !== -1 ? args[repoIdx + 1] : undefined;
-
   try {
-    const { owner, repo } = await getRepoDetails(repoOverride);
+    const { owner, repo } = await getRepoDetails(options.repo);
     const token = await getAuthToken();
     console.log(`Repository: ${owner}/${repo}`);
     console.log(`Auth Token: ${token ? "Detected" : "Not found"}`);

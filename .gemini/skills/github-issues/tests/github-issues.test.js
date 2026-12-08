@@ -5,7 +5,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  getOctokit,
   getRepoDetails,
+  isGraphqlAuthError,
+  parseAuthArgs,
   parseIssueRef,
   parseRepoSpec,
   sys,
@@ -163,6 +166,138 @@ test("github-issues skill - auth helpers", async (t) => {
       );
       assert.throws(() => parseIssueRef(""), /required/);
       assert.throws(() => parseIssueRef("abc"), /Invalid issue reference/);
+    },
+  );
+
+  await t.test(
+    "getOctokit falls back to the gh token for GraphQL HTTP and payload auth errors",
+    async () => {
+      for (const mode of ["http401", "payload"]) {
+        const seen = [];
+        const originalFetch = globalThis.fetch;
+        const originalExec = sys.execFileAsync;
+        sys.execFileAsync = async () => ({ stdout: "good-gh-token\n" });
+        globalThis.fetch = async (url, init) => {
+          const auth = new globalThis.Headers(init.headers).get(
+            "authorization",
+          );
+          seen.push(auth);
+          let status = 200;
+          let body = { data: { viewer: { login: "me" } } };
+          if (auth !== "token good-gh-token") {
+            if (mode === "http401") {
+              status = 401;
+              body = { message: "Bad credentials" };
+            } else {
+              body = {
+                data: null,
+                errors: [
+                  {
+                    type: "FORBIDDEN",
+                    message: "Resource protected by SAML enforcement.",
+                  },
+                ],
+              };
+            }
+          }
+          return new globalThis.Response(JSON.stringify(body), {
+            status,
+            headers: { "content-type": "application/json" },
+          });
+        };
+        try {
+          await withEnv(
+            { GITHUB_TOKEN: "bad-env-token", GH_TOKEN: undefined },
+            async () => {
+              const octokit = await getOctokit();
+              assert.deepStrictEqual(
+                await octokit.graphql("query { viewer { login } }"),
+                { viewer: { login: "me" } },
+              );
+            },
+          );
+          assert.deepStrictEqual(
+            seen,
+            ["token bad-env-token", "token good-gh-token"],
+            mode,
+          );
+        } finally {
+          globalThis.fetch = originalFetch;
+          sys.execFileAsync = originalExec;
+        }
+      }
+    },
+  );
+
+  await t.test(
+    "isGraphqlAuthError only matches authorization payload errors",
+    () => {
+      assert.strictEqual(
+        isGraphqlAuthError({
+          name: "GraphqlResponseError",
+          errors: [{ type: "FORBIDDEN" }],
+        }),
+        true,
+      );
+      assert.strictEqual(
+        isGraphqlAuthError({
+          name: "GraphqlResponseError",
+          errors: [{ type: "NOT_FOUND" }],
+        }),
+        false,
+      );
+      assert.strictEqual(isGraphqlAuthError(new Error("boom")), false);
+    },
+  );
+
+  await t.test("parseAuthArgs accepts -R, --repo, and --repo=", () => {
+    assert.deepStrictEqual(parseAuthArgs(["-R", "acme/repo"]), {
+      repo: "acme/repo",
+      help: false,
+    });
+    assert.deepStrictEqual(parseAuthArgs(["--repo", "acme/repo"]), {
+      repo: "acme/repo",
+      help: false,
+    });
+    assert.deepStrictEqual(parseAuthArgs(["--repo=acme/repo"]), {
+      repo: "acme/repo",
+      help: false,
+    });
+    assert.deepStrictEqual(parseAuthArgs(["-h"]), {
+      repo: undefined,
+      help: true,
+    });
+    assert.throws(() => parseAuthArgs(["--bogus"]), /Unknown option/);
+  });
+
+  await t.test(
+    "parseIssueRef rejects URLs on other hosts or with trailing garbage",
+    () => {
+      assert.deepStrictEqual(
+        parseIssueRef("https://www.github.com/acme/repo/issues/9?x=1"),
+        {
+          owner: "acme",
+          repo: "repo",
+          number: 9,
+        },
+      );
+      assert.throws(
+        () =>
+          parseIssueRef("https://not.example/github.com/acme/repo/issues/9"),
+        /Invalid issue reference/,
+      );
+      assert.throws(
+        () => parseIssueRef("https://evilgithub.com/acme/repo/issues/9"),
+        /Invalid issue reference/,
+      );
+      assert.throws(
+        () => parseIssueRef("see github.com/acme/repo/issues/9"),
+        /Invalid issue reference/,
+      );
+      assert.throws(
+        () => parseIssueRef("https://github.com/acme/repo/issues/9abc"),
+        /Invalid issue reference/,
+      );
     },
   );
 });
@@ -345,6 +480,45 @@ test("github-issues skill - list_issues", async (t) => {
   });
 
   await t.test(
+    "listIssues paginates milestones to resolve titles beyond the first page",
+    async () => {
+      const pages = [];
+      let captured;
+      const firstPage = Array.from({ length: 100 }, (_, i) => ({
+        title: `m${i}`,
+        number: i + 1,
+      }));
+      const octokit = {
+        rest: {
+          issues: {
+            listMilestones: async (params) => {
+              pages.push(params.page);
+              return {
+                data:
+                  params.page === 1
+                    ? firstPage
+                    : [{ title: "Late", number: 250 }],
+              };
+            },
+            listForRepo: async (params) => {
+              captured = params;
+              return { data: [] };
+            },
+          },
+        },
+      };
+      await listIssues({
+        octokit,
+        owner: "o",
+        repo: "r",
+        options: parseListArgs(["-m", "late"]),
+      });
+      assert.strictEqual(captured.milestone, 250);
+      assert.deepStrictEqual(pages, [1, 2]);
+    },
+  );
+
+  await t.test(
     "listIssues uses the search API with advanced search when a query is provided",
     async () => {
       let captured;
@@ -458,7 +632,7 @@ test("github-issues skill - read_issue", async (t) => {
   });
 
   await t.test(
-    "readIssue fetches all comment pages and honours --last",
+    "readIssue fetches only the trailing comment page for --last",
     async () => {
       const all = Array.from({ length: 150 }, (_, i) => ({
         id: i + 1,
@@ -491,7 +665,7 @@ test("github-issues skill - read_issue", async (t) => {
         number: 1,
         last: 2,
       });
-      assert.deepStrictEqual(pages, [1, 2]);
+      assert.deepStrictEqual(pages, [2]);
       assert.strictEqual(result.totalComments, 150);
       assert.deepStrictEqual(
         result.comments.map((c) => c.body),
@@ -509,6 +683,63 @@ test("github-issues skill - read_issue", async (t) => {
         /\[Comment #150\] @user149 on 2026-01-01 00:00 UTC:\ncomment 150/,
       );
       assert.match(text, /Reactions: {2}👍 3 {2}❤️ 1/);
+    },
+  );
+
+  await t.test(
+    "readIssue --last handles page boundaries, stale counts, and deletions",
+    async () => {
+      const makeComments = (n) =>
+        Array.from({ length: n }, (_, i) => ({
+          id: i + 1,
+          user: { login: "u" },
+          body: `comment ${i + 1}`,
+        }));
+      const run = async ({ reported, actual, last }) => {
+        const all = makeComments(actual);
+        const pages = [];
+        const octokit = {
+          rest: {
+            issues: {
+              get: async () => ({ data: rawIssue({ comments: reported }) }),
+              listComments: async ({ page, per_page: perPage }) => {
+                pages.push(page);
+                return {
+                  data: all.slice((page - 1) * perPage, page * perPage),
+                };
+              },
+            },
+          },
+        };
+        const result = await readIssue({
+          octokit,
+          owner: "o",
+          repo: "r",
+          number: 1,
+          last,
+        });
+        return { pages, result, bodies: result.comments.map((c) => c.body) };
+      };
+
+      const spanning = await run({ reported: 250, actual: 250, last: 60 });
+      assert.deepStrictEqual(spanning.pages, [2, 3]);
+      assert.strictEqual(spanning.bodies.length, 60);
+      assert.strictEqual(spanning.bodies[0], "comment 191");
+      assert.strictEqual(spanning.result.totalComments, 250);
+
+      const stale = await run({ reported: 150, actual: 210, last: 2 });
+      assert.deepStrictEqual(stale.pages, [2, 3]);
+      assert.deepStrictEqual(stale.bodies, ["comment 209", "comment 210"]);
+      assert.strictEqual(stale.result.totalComments, 210);
+
+      const deleted = await run({ reported: 150, actual: 100, last: 2 });
+      assert.deepStrictEqual(deleted.pages, [2, 1, 2]);
+      assert.deepStrictEqual(deleted.bodies, ["comment 99", "comment 100"]);
+      assert.strictEqual(deleted.result.totalComments, 100);
+
+      const full = await run({ reported: 150, actual: 150, last: undefined });
+      assert.deepStrictEqual(full.pages, [1, 2]);
+      assert.strictEqual(full.bodies.length, 150);
     },
   );
 
@@ -540,6 +771,76 @@ test("github-issues skill - read_issue", async (t) => {
         formatIssue(result),
         /Comments omitted; rerun without --no-comments/,
       );
+    },
+  );
+
+  await t.test(
+    "readIssue and fetchRelated report REST page-limit truncation",
+    async () => {
+      const fullPage = (page) =>
+        Array.from({ length: 100 }, (_, i) => ({
+          id: (page - 1) * 100 + i + 1,
+          user: { login: "u" },
+          body: "c",
+        }));
+      const octokit = {
+        graphql: async () => ({ repository: { issue: {} } }),
+        rest: {
+          issues: {
+            get: async () => ({ data: rawIssue({ comments: 9999 }) }),
+            listComments: async ({ page }) => ({ data: fullPage(page) }),
+            listEventsForTimeline: async () => ({
+              data: Array.from({ length: 100 }, () => ({ event: "labeled" })),
+            }),
+          },
+        },
+      };
+
+      const result = await readIssue({
+        octokit,
+        owner: "o",
+        repo: "r",
+        number: 1,
+        related: true,
+      });
+      assert.strictEqual(result.comments.length, 5000);
+      assert.deepStrictEqual(result.warnings, [
+        "Stopped after 5000 comments (page limit reached); the list may be incomplete.",
+      ]);
+      assert.strictEqual(result.related.errors.length, 1);
+      assert.match(
+        result.related.errors[0],
+        /Stopped after 5000 timeline events .*Cross-references and commits/,
+      );
+      assert.match(
+        formatIssue(result),
+        /--- Comments \(5000\) ---\n⚠️ {2}Stopped after 5000 comments/,
+      );
+
+      const tail = await readIssue({
+        octokit,
+        owner: "o",
+        repo: "r",
+        number: 1,
+        last: 3,
+      });
+      assert.strictEqual(tail.warnings.length, 1);
+      assert.match(tail.warnings[0], /page limit reached/);
+
+      const complete = await readIssue({
+        octokit: {
+          rest: {
+            issues: {
+              get: octokit.rest.issues.get,
+              listComments: async () => ({ data: [] }),
+            },
+          },
+        },
+        owner: "o",
+        repo: "r",
+        number: 1,
+      });
+      assert.deepStrictEqual(complete.warnings, []);
     },
   );
 
@@ -694,6 +995,141 @@ test("github-issues skill - read_issue", async (t) => {
         /Referenced from \(1\):\n {2}- PR x\/y#8 \[MERGED\] Other/,
       );
       assert.match(text, /Closed by commit: def456/);
+    },
+  );
+
+  await t.test(
+    "fetchRelated follows GraphQL cursors for sub-issues and linked PRs",
+    async () => {
+      const ref = (n) => ({
+        number: n,
+        title: `T${n}`,
+        state: "OPEN",
+        url: `u${n}`,
+        repository: { nameWithOwner: "o/r" },
+      });
+      const calls = [];
+      const octokit = {
+        graphql: async (query, vars) => {
+          calls.push(vars);
+          if (vars.subIssuesAfter === "S1") {
+            return {
+              repository: {
+                issue: {
+                  subIssues: {
+                    pageInfo: { hasNextPage: false },
+                    nodes: [ref(101)],
+                  },
+                },
+              },
+            };
+          }
+          if (vars.linkedPrsAfter === "P1") {
+            return {
+              repository: {
+                issue: {
+                  closedByPullRequestsReferences: {
+                    pageInfo: { hasNextPage: true, endCursor: "P2" },
+                    nodes: [ref(201)],
+                  },
+                },
+              },
+            };
+          }
+          if (vars.linkedPrsAfter === "P2") {
+            return {
+              repository: {
+                issue: {
+                  closedByPullRequestsReferences: {
+                    pageInfo: { hasNextPage: false },
+                    nodes: [ref(202)],
+                  },
+                },
+              },
+            };
+          }
+          return {
+            repository: {
+              issue: {
+                parent: null,
+                subIssues: {
+                  pageInfo: { hasNextPage: true, endCursor: "S1" },
+                  nodes: [ref(100)],
+                },
+                closedByPullRequestsReferences: {
+                  pageInfo: { hasNextPage: true, endCursor: "P1" },
+                  nodes: [ref(200)],
+                },
+              },
+            },
+          };
+        },
+        rest: { issues: { listEventsForTimeline: async () => ({ data: [] }) } },
+      };
+      const related = await fetchRelated({
+        octokit,
+        owner: "o",
+        repo: "r",
+        number: 2,
+      });
+      assert.deepStrictEqual(
+        related.subIssues.map((s) => s.number),
+        [100, 101],
+      );
+      assert.deepStrictEqual(
+        related.linkedPullRequests.map((p) => p.number),
+        [200, 201, 202],
+      );
+      assert.deepStrictEqual(related.errors, []);
+      assert.strictEqual(calls.length, 4);
+      assert.ok(
+        calls.every((v) => v.owner === "o" && v.repo === "r" && v.number === 2),
+      );
+    },
+  );
+
+  await t.test(
+    "fetchRelated surfaces truncation when the page limit is reached",
+    async () => {
+      let page = 0;
+      const octokit = {
+        graphql: async () => {
+          page++;
+          const conn = {
+            pageInfo: { hasNextPage: true, endCursor: `c${page}` },
+            nodes: [
+              {
+                number: page,
+                title: "t",
+                state: "OPEN",
+                url: "u",
+                repository: { nameWithOwner: "o/r" },
+              },
+            ],
+          };
+          return {
+            repository: {
+              issue: {
+                subIssues: conn,
+                closedByPullRequestsReferences: { nodes: [] },
+              },
+            },
+          };
+        },
+        rest: { issues: { listEventsForTimeline: async () => ({ data: [] }) } },
+      };
+      const related = await fetchRelated({
+        octokit,
+        owner: "o",
+        repo: "r",
+        number: 2,
+      });
+      assert.strictEqual(related.subIssues.length, 50);
+      assert.strictEqual(related.errors.length, 1);
+      assert.match(
+        related.errors[0],
+        /Only the first 50 sub-issues were retrieved/,
+      );
     },
   );
 

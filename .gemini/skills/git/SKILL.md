@@ -131,7 +131,7 @@ To create a commit that blocks commits to `main`/`master`, validates against Con
 node ./scripts/commit.js -m "fix: your commit message"
 ```
 
-Product roots resolve in this order: `project.productPaths` in `.gemini/settings.json`, then layout detection (top-level directories containing Go sources, excluding tests, examples, docs, and tooling), then the fallback `internal/`. To see the roots for the current repository:
+Product roots resolve in this order: `project.productPaths` in `.gemini/settings.json`, then layout detection (top-level directories containing Go sources, excluding tests, examples, docs, and tooling, plus root-level `.go` files such as `main.go`), then the fallback `internal/`. To see the roots for the current repository:
 
 ```bash
 node ./scripts/product-roots.js

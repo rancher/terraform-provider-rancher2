@@ -105,6 +105,25 @@ test("git skill - commit message validation", async (t) => {
     assert.match(res.reason, /exceeds 70 characters/);
   });
 
+  await t.test("names the resolved product roots in boundary errors", () => {
+    const res = validateCommitMessage({
+      message: "feat: x",
+      affectsProduct: false,
+      productRoots: ["rancher/", "rancher2/", "main.go"],
+    });
+    assert.strictEqual(res.valid, false);
+    assert.match(
+      res.reason,
+      /outside product roots: 'rancher\/', 'rancher2\/', 'main\.go'/,
+    );
+    assert.doesNotMatch(res.reason, /internal/);
+    const generic = validateCommitMessage({
+      message: "feat: x",
+      affectsProduct: false,
+    });
+    assert.match(generic.reason, /outside the product roots/);
+  });
+
   await t.test(
     "enforces product boundary rules for non-product changes",
     () => {
@@ -2164,6 +2183,30 @@ test("git skill - getProductRoots and fileAffectsProduct", async (t) => {
           source: "detected",
         });
         assert.deepStrictEqual(await getProductRoots(tmp), ["rancher2/"]);
+
+        // Root-level Go sources (e.g. a provider main.go) are product files matched exactly.
+        await fs.writeFile(path.join(tmp, "main.go"), "package main\n");
+        assert.deepStrictEqual(detectProductRoots(tmp), [
+          "main.go",
+          "rancher2/",
+        ]);
+        assert.strictEqual(
+          fileAffectsProduct("main.go", detectProductRoots(tmp)),
+          true,
+        );
+        assert.strictEqual(
+          fileAffectsProduct("./main.go", detectProductRoots(tmp)),
+          true,
+        );
+        assert.strictEqual(
+          fileAffectsProduct("main.go.bak", detectProductRoots(tmp)),
+          false,
+        );
+        assert.strictEqual(
+          fileAffectsProduct("examples/main.go", detectProductRoots(tmp)),
+          false,
+        );
+        await fs.rm(path.join(tmp, "main.go"));
 
         // Configured project.productPaths wins over detection.
         await fs.mkdir(path.join(tmp, ".gemini"), { recursive: true });

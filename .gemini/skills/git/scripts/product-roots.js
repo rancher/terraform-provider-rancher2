@@ -75,9 +75,12 @@ function containsGoSource(dir, depth = 0) {
 /**
  * Detects product roots from the repository layout: every top-level, non-hidden
  * directory containing Go sources, excluding well-known non-product directories
- * (tests, examples, docs, tooling, vendored code).
+ * (tests, examples, docs, tooling, vendored code), plus root-level Go source files
+ * (for example a provider's `main.go` entrypoint). Directories are returned with a
+ * trailing slash; root-level files are returned as exact paths, which
+ * `fileAffectsProduct` matches exactly.
  * @param {string} repoRoot
- * @returns {Array<string>} Sorted roots with trailing slashes (empty when none found)
+ * @returns {Array<string>} Sorted roots (empty when none found)
  */
 export function detectProductRoots(repoRoot) {
   let entries;
@@ -86,7 +89,7 @@ export function detectProductRoots(repoRoot) {
   } catch {
     return [];
   }
-  return entries
+  const dirs = entries
     .filter(
       (e) =>
         e.isDirectory() &&
@@ -94,8 +97,13 @@ export function detectProductRoots(repoRoot) {
         !NON_PRODUCT_DIRS.has(e.name.toLowerCase()),
     )
     .filter((e) => containsGoSource(path.join(repoRoot, e.name)))
-    .map((e) => `${e.name}/`)
-    .sort();
+    .map((e) => `${e.name}/`);
+  const rootGoFiles = entries
+    .filter(
+      (e) => e.isFile() && !e.name.startsWith(".") && e.name.endsWith(".go"),
+    )
+    .map((e) => e.name);
+  return [...dirs, ...rootGoFiles].sort();
 }
 
 /**
@@ -179,7 +187,7 @@ changes are only allowed when product files change) and where they came from.
 Resolution order:
   1. project.productPaths in <repo_root>/.gemini/settings.json
   2. Top-level directories containing Go sources (excluding tests, examples,
-     docs, tooling, and vendored code)
+     docs, tooling, and vendored code), plus root-level .go files
   3. ${JSON.stringify(DEFAULT_PRODUCT_ROOTS)}
 
 Arguments:

@@ -18,6 +18,8 @@ function fakeAgent({
   chunks = [{ type: "content", value: "hi" }],
   hang = false,
   initError = null,
+  initDelayMs = 0,
+  streamDelayMs = 0,
 } = {}) {
   const sessions = [];
   const createAgent = () => ({
@@ -25,19 +27,35 @@ function fakeAgent({
       const s = {
         closed: 0,
         signal: null,
+        streamStarted: false,
+        streamFinalized: false,
         async initialize() {
+          if (initDelayMs) {
+            await new Promise((resolve) => setTimeout(resolve, initDelayMs));
+          }
           if (initError) {
             throw initError;
           }
         },
         async *sendStream(_prompt, signal) {
           s.signal = signal;
-          if (hang) {
-            // Never yields and ignores the abort signal, like a wedged SDK stream.
-            await new Promise(() => {});
-          }
-          for (const c of chunks) {
-            yield c;
+          s.streamStarted = true;
+          try {
+            if (hang) {
+              // Never yields and ignores the abort signal, like a wedged SDK stream.
+              await new Promise(() => {});
+            }
+            if (streamDelayMs) {
+              // Ignores the abort signal and yields late, after the deadline.
+              await new Promise((resolve) =>
+                setTimeout(resolve, streamDelayMs),
+              );
+            }
+            for (const c of chunks) {
+              yield c;
+            }
+          } finally {
+            s.streamFinalized = true;
           }
         },
         async close() {
@@ -85,6 +103,51 @@ test("exercise-agents - exerciseModel timeout and cleanup", async (t) => {
       assert.ok(Date.now() - started < 2000);
       assert.strictEqual(sessions[0].signal.aborted, true);
       assert.strictEqual(sessions[0].closed, 1);
+    },
+  );
+
+  await t.test(
+    "late chunks after the timeout are dropped and the stream generator is closed",
+    async () => {
+      const { createAgent, sessions } = fakeAgent({
+        streamDelayMs: 80,
+        chunks: [
+          { type: "content", value: "late " },
+          { type: "content", value: "reply" },
+        ],
+      });
+      const texts = [];
+      await assert.rejects(
+        exerciseModel("m", {
+          createAgent,
+          timeoutMs: 20,
+          onText: (text) => texts.push(text),
+        }),
+        /timed out/,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.deepStrictEqual(texts, []);
+      assert.strictEqual(sessions[0].signal.aborted, true);
+      assert.strictEqual(sessions[0].streamFinalized, true);
+    },
+  );
+
+  await t.test(
+    "an initialize that finishes after the timeout never opens a stream",
+    async () => {
+      const { createAgent, sessions } = fakeAgent({ initDelayMs: 80 });
+      const texts = [];
+      await assert.rejects(
+        exerciseModel("m", {
+          createAgent,
+          timeoutMs: 20,
+          onText: (text) => texts.push(text),
+        }),
+        /timed out/,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.strictEqual(sessions[0].streamStarted, false);
+      assert.deepStrictEqual(texts, []);
     },
   );
 

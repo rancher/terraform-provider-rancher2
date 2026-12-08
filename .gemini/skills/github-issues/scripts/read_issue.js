@@ -9,36 +9,55 @@ import {
 import { formatDate, summarizeIssue } from "./list_issues.js";
 
 const MAX_PAGES = 50;
+const RELATED_PAGE_SIZE = 100;
+
+const REF_NODE_FIELDS = `
+          number
+          title
+          state
+          url
+          repository { nameWithOwner }`;
+
+const SUB_ISSUES_CONNECTION = `subIssues(first: ${RELATED_PAGE_SIZE}, after: $subIssuesAfter) {
+        pageInfo { hasNextPage endCursor }
+        nodes {${REF_NODE_FIELDS}
+        }
+      }`;
+
+const LINKED_PRS_CONNECTION = `closedByPullRequestsReferences(first: ${RELATED_PAGE_SIZE}, after: $linkedPrsAfter, includeClosedPrs: true) {
+        pageInfo { hasNextPage endCursor }
+        nodes {${REF_NODE_FIELDS}
+        }
+      }`;
 
 const RELATED_QUERY = `
-query($owner: String!, $repo: String!, $number: Int!) {
+query($owner: String!, $repo: String!, $number: Int!, $subIssuesAfter: String, $linkedPrsAfter: String) {
   repository(owner: $owner, name: $repo) {
     issue(number: $number) {
-      parent {
-        number
-        title
-        state
-        url
-        repository { nameWithOwner }
+      parent {${REF_NODE_FIELDS}
       }
-      subIssues(first: 50) {
-        nodes {
-          number
-          title
-          state
-          url
-          repository { nameWithOwner }
-        }
-      }
-      closedByPullRequestsReferences(first: 25, includeClosedPrs: true) {
-        nodes {
-          number
-          title
-          state
-          url
-          repository { nameWithOwner }
-        }
-      }
+      ${SUB_ISSUES_CONNECTION}
+      ${LINKED_PRS_CONNECTION}
+    }
+  }
+}
+`;
+
+const SUB_ISSUES_PAGE_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $subIssuesAfter: String) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      ${SUB_ISSUES_CONNECTION}
+    }
+  }
+}
+`;
+
+const LINKED_PRS_PAGE_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $linkedPrsAfter: String) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      ${LINKED_PRS_CONNECTION}
     }
   }
 }
@@ -128,22 +147,76 @@ export function parseReadArgs(argv) {
 }
 
 /**
- * Fetches every page of a list endpoint that accepts `page` / `per_page`.
+ * Fetches every page of a list endpoint that accepts `page` / `per_page`, up to MAX_PAGES.
  * @param {Function} method - Octokit REST method
  * @param {object} params
- * @returns {Promise<object[]>}
+ * @returns {Promise<{items: object[], truncated: boolean}>} `truncated` is true when the
+ *   page limit was reached while full pages were still being returned
  */
 async function fetchAllPages(method, params) {
-  const all = [];
+  const items = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
     const { data } = await method({ ...params, per_page: 100, page });
+    const pageItems = data || [];
+    items.push(...pageItems);
+    if (pageItems.length < 100) {
+      return { items, truncated: false };
+    }
+  }
+  return { items, truncated: true };
+}
+
+/**
+ * Builds the warning reported when a paginated list hit the page limit.
+ * @param {number} count - Items retrieved before stopping
+ * @param {string} label - Plural noun for the items
+ * @returns {string}
+ */
+function truncationWarning(count, label) {
+  return `Stopped after ${count} ${label} (page limit reached); the list may be incomplete.`;
+}
+
+/**
+ * Fetches only the trailing comment page(s) needed to return the last N comments.
+ * Uses the issue's comment count to pick the starting page, keeps paging while full pages
+ * come back (the count can be stale), and falls back to a full fetch if deletions left
+ * fewer comments than requested.
+ * @param {Function} method - Octokit list comments method
+ * @param {object} params - Base request parameters
+ * @param {number} count - Comment count reported by the issue
+ * @param {number} last - Number of trailing comments wanted
+ * @returns {Promise<{comments: object[], total: number, truncated: boolean}>}
+ */
+async function fetchLastComments(method, params, count, last) {
+  const startIndex = Math.max(0, count - last);
+  const startPage = Math.floor(startIndex / 100) + 1;
+  const collected = [];
+  let truncated = true;
+  for (let page = startPage; page < startPage + MAX_PAGES; page++) {
+    const { data } = await method({ ...params, per_page: 100, page });
     const items = data || [];
-    all.push(...items);
+    collected.push(...items);
     if (items.length < 100) {
+      truncated = false;
       break;
     }
   }
-  return all;
+  if (collected.length < last && startPage > 1) {
+    const { items: all, truncated: allTruncated } = await fetchAllPages(
+      method,
+      params,
+    );
+    return {
+      comments: all.slice(-last),
+      total: all.length,
+      truncated: allTruncated,
+    };
+  }
+  return {
+    comments: collected.slice(-last),
+    total: (startPage - 1) * 100 + collected.length,
+    truncated,
+  };
 }
 
 /**
@@ -159,6 +232,41 @@ function normalizeRefNode(node) {
     state: node.state ? node.state.toLowerCase() : null,
     html_url: node.url,
   };
+}
+
+/**
+ * Follows a GraphQL connection's cursors until every node is collected or MAX_PAGES is reached.
+ * @param {object} params
+ * @param {Function} params.octokit - Octokit instance (uses `graphql`)
+ * @param {object} [params.first] - The connection from the initial query ({pageInfo, nodes})
+ * @param {string} params.query - Query that fetches one page of the connection
+ * @param {string} params.cursorVar - Name of the `after` cursor variable in the query
+ * @param {string} params.field - Connection field name under `repository.issue`
+ * @param {object} params.variables - Base query variables
+ * @returns {Promise<{nodes: object[], truncated: boolean}>}
+ */
+async function paginateConnection({
+  octokit,
+  first,
+  query,
+  cursorVar,
+  field,
+  variables,
+}) {
+  const nodes = [...(first?.nodes || [])];
+  let pageInfo = first?.pageInfo;
+  let pages = 1;
+  while (pageInfo?.hasNextPage && pageInfo.endCursor && pages < MAX_PAGES) {
+    const res = await octokit.graphql(query, {
+      ...variables,
+      [cursorVar]: pageInfo.endCursor,
+    });
+    const conn = res?.repository?.issue?.[field];
+    nodes.push(...(conn?.nodes || []));
+    pageInfo = conn?.pageInfo;
+    pages++;
+  }
+  return { nodes, truncated: Boolean(pageInfo?.hasNextPage) };
 }
 
 /**
@@ -185,16 +293,44 @@ export async function fetchRelated({ octokit, owner, repo, number }) {
     if (node?.parent) {
       related.parent = normalizeRefNode(node.parent);
     }
-    related.subIssues = (node?.subIssues?.nodes || []).map(normalizeRefNode);
-    related.linkedPullRequests = (
-      node?.closedByPullRequestsReferences?.nodes || []
-    ).map(normalizeRefNode);
+    const connections = [
+      {
+        field: "subIssues",
+        target: "subIssues",
+        query: SUB_ISSUES_PAGE_QUERY,
+        cursorVar: "subIssuesAfter",
+        label: "sub-issues",
+      },
+      {
+        field: "closedByPullRequestsReferences",
+        target: "linkedPullRequests",
+        query: LINKED_PRS_PAGE_QUERY,
+        cursorVar: "linkedPrsAfter",
+        label: "linked pull requests",
+      },
+    ];
+    for (const conn of connections) {
+      const { nodes, truncated } = await paginateConnection({
+        octokit,
+        first: node?.[conn.field],
+        query: conn.query,
+        cursorVar: conn.cursorVar,
+        field: conn.field,
+        variables: { owner, repo, number },
+      });
+      related[conn.target] = nodes.map(normalizeRefNode);
+      if (truncated) {
+        related.errors.push(
+          `Only the first ${nodes.length} ${conn.label} were retrieved (page limit reached); the list is incomplete.`,
+        );
+      }
+    }
   } catch (err) {
     related.errors.push(`GraphQL relationships unavailable: ${err.message}`);
   }
 
   try {
-    const events = await fetchAllPages(
+    const { items: events, truncated: timelineTruncated } = await fetchAllPages(
       octokit.rest.issues.listEventsForTimeline,
       {
         owner,
@@ -202,6 +338,11 @@ export async function fetchRelated({ octokit, owner, repo, number }) {
         issue_number: number,
       },
     );
+    if (timelineTruncated) {
+      related.errors.push(
+        `${truncationWarning(events.length, "timeline events")} Cross-references and commits may be missing.`,
+      );
+    }
     const seen = new Set();
     for (const ev of events) {
       if (ev.event === "cross-referenced" && ev.source?.issue) {
@@ -256,7 +397,7 @@ export async function fetchRelated({ octokit, owner, repo, number }) {
  * @param {number} [params.last] - Only return the last N comments
  * @param {boolean} [params.related=false]
  * @param {boolean} [params.raw=false] - Keep HTML comments in bodies
- * @returns {Promise<{issue: object, body: string, reactions: object, closedBy: string|null, comments: object[], totalComments: number, related: object|null}>}
+ * @returns {Promise<{issue: object, body: string, reactions: object, closedBy: string|null, comments: object[], totalComments: number, warnings: string[], related: object|null}>}
  */
 export async function readIssue({
   octokit,
@@ -275,12 +416,33 @@ export async function readIssue({
   });
 
   let comments = [];
+  let fetchedTotal = 0;
+  const warnings = [];
   if (includeComments && (raw.comments ?? 0) > 0) {
-    const rawComments = await fetchAllPages(octokit.rest.issues.listComments, {
-      owner,
-      repo,
-      issue_number: number,
-    });
+    const params = { owner, repo, issue_number: number };
+    let rawComments;
+    let truncated;
+    if (last) {
+      ({
+        comments: rawComments,
+        total: fetchedTotal,
+        truncated,
+      } = await fetchLastComments(
+        octokit.rest.issues.listComments,
+        params,
+        raw.comments,
+        last,
+      ));
+    } else {
+      ({ items: rawComments, truncated } = await fetchAllPages(
+        octokit.rest.issues.listComments,
+        params,
+      ));
+      fetchedTotal = rawComments.length;
+    }
+    if (truncated) {
+      warnings.push(truncationWarning(fetchedTotal, "comments"));
+    }
     comments = rawComments.map((c) => ({
       id: c.id,
       author: c.user?.login || "ghost",
@@ -291,7 +453,7 @@ export async function readIssue({
       body: cleanBody(c.body, keepRaw),
     }));
   }
-  const totalComments = includeComments ? comments.length : (raw.comments ?? 0);
+  const totalComments = includeComments ? fetchedTotal : (raw.comments ?? 0);
   if (last && comments.length > last) {
     comments = comments.slice(-last);
   }
@@ -311,6 +473,7 @@ export async function readIssue({
     closedBy: raw.closed_by?.login || null,
     comments,
     totalComments,
+    warnings,
     related: related
       ? await fetchRelated({ octokit, owner, repo, number })
       : null,
@@ -340,8 +503,16 @@ function formatRefs(items, defaultRepo) {
  * @returns {string}
  */
 export function formatIssue(result) {
-  const { issue, body, reactions, closedBy, comments, totalComments, related } =
-    result;
+  const {
+    issue,
+    body,
+    reactions,
+    closedBy,
+    comments,
+    totalComments,
+    warnings,
+    related,
+  } = result;
   const lines = [];
 
   lines.push(`=== Issue #${issue.number}: ${issue.title} ===`);
@@ -458,6 +629,9 @@ export function formatIssue(result) {
         ? `showing last ${comments.length} of ${totalComments}`
         : totalComments;
     lines.push("", `--- Comments (${shown}) ---`);
+    for (const w of warnings || []) {
+      lines.push(`⚠️  ${w}`);
+    }
     for (const c of comments) {
       const assoc =
         c.author_association && c.author_association !== "NONE"
