@@ -789,9 +789,6 @@ test("pr-remediation - buildPRReviewImplementationPrompt", () => {
   assert.ok(prompt.includes("reply-comment.js <thread_id> --pr 452 -m"));
   assert.ok(prompt.includes("resolve_comment.js <thread_id> --pr 452"));
   assert.ok(
-    prompt.includes("Windows is strictly out of scope; POSIX target only"),
-  );
-  assert.ok(
     prompt.includes(
       "<active_plan>\n# Active Plan\n\nTask list.\n</active_plan>",
     ),

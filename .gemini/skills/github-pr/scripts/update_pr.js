@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs/promises";
 import { getOctokit, getRepoDetails } from "./auth.js";
 import { findPR } from "./find_pr.js";
 
@@ -58,10 +59,10 @@ export async function updatePR({
  * - [pr_target, title]
  * - [title, body]
  * - [title]
- * - [--title title] [--body body] [--state open|closed] [pr_target]
- * - [-t title] [-b body] [-s open|closed] [pr_target]
+ * - [--title title] [--body body] [--body-file path] [--state open|closed] [pr_target]
+ * - [-t title] [-b body] [-F path] [-s open|closed] [pr_target]
  * @param {Array<string>} args
- * @returns {{prTarget?: string, title?: string, body?: string, state?: string}}
+ * @returns {{prTarget?: string, title?: string, body?: string, bodyFile?: string, state?: string}}
  */
 export function parseUpdateArgs(args) {
   if (!args || args.length === 0) {
@@ -74,12 +75,16 @@ export function parseUpdateArgs(args) {
       a === "--title" ||
       a === "-b" ||
       a === "--body" ||
+      a === "-F" ||
+      a === "--body-file" ||
       a === "-s" ||
       a === "--state" ||
       a.startsWith("-t=") ||
       a.startsWith("--title=") ||
       a.startsWith("-b=") ||
       a.startsWith("--body=") ||
+      a.startsWith("-F=") ||
+      a.startsWith("--body-file=") ||
       a.startsWith("-s=") ||
       a.startsWith("--state="),
   );
@@ -88,27 +93,71 @@ export function parseUpdateArgs(args) {
     let prTarget = undefined;
     let title = undefined;
     let body = undefined;
+    let bodyFile = undefined;
     let state = undefined;
 
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
-      if ((a === "-t" || a === "--title") && i + 1 < args.length) {
-        title = args[++i];
+      if (a === "-t" || a === "--title") {
+        if (i + 1 < args.length) {
+          title = args[++i];
+        } else {
+          return { error: `Option '${a}' requires a value.` };
+        }
       } else if (a.startsWith("-t=") || a.startsWith("--title=")) {
-        title = a.slice(a.indexOf("=") + 1);
-      } else if ((a === "-b" || a === "--body") && i + 1 < args.length) {
-        body = args[++i];
+        const val = a.slice(a.indexOf("=") + 1);
+        if (!val) {
+          const opt = a.slice(0, a.indexOf("="));
+          return { error: `Option '${opt}' requires a value.` };
+        }
+        title = val;
+      } else if (a === "-b" || a === "--body") {
+        if (i + 1 < args.length) {
+          body = args[++i];
+        } else {
+          return { error: `Option '${a}' requires a value.` };
+        }
       } else if (a.startsWith("-b=") || a.startsWith("--body=")) {
-        body = a.slice(a.indexOf("=") + 1);
-      } else if ((a === "-s" || a === "--state") && i + 1 < args.length) {
-        state = args[++i];
+        const val = a.slice(a.indexOf("=") + 1);
+        if (!val) {
+          const opt = a.slice(0, a.indexOf("="));
+          return { error: `Option '${opt}' requires a value.` };
+        }
+        body = val;
+      } else if (a === "-F" || a === "--body-file") {
+        if (i + 1 < args.length) {
+          bodyFile = args[++i];
+        } else {
+          return { error: `Option '${a}' requires a value.` };
+        }
+      } else if (a.startsWith("-F=") || a.startsWith("--body-file=")) {
+        const val = a.slice(a.indexOf("=") + 1);
+        if (!val) {
+          const opt = a.slice(0, a.indexOf("="));
+          return { error: `Option '${opt}' requires a value.` };
+        }
+        bodyFile = val;
+      } else if (a === "-s" || a === "--state") {
+        if (i + 1 < args.length) {
+          state = args[++i];
+        } else {
+          return { error: `Option '${a}' requires a value.` };
+        }
       } else if (a.startsWith("-s=") || a.startsWith("--state=")) {
-        state = a.slice(a.indexOf("=") + 1);
+        const val = a.slice(a.indexOf("=") + 1);
+        if (!val) {
+          const opt = a.slice(0, a.indexOf("="));
+          return { error: `Option '${opt}' requires a value.` };
+        }
+        state = val;
       } else if (!prTarget && !a.startsWith("-")) {
         prTarget = a;
       }
     }
     const result = { prTarget: prTarget || "current", title, body };
+    if (bodyFile !== undefined) {
+      result.bodyFile = bodyFile;
+    }
     if (state !== undefined) {
       result.state = state;
     }
@@ -142,7 +191,7 @@ export function parseUpdateArgs(args) {
  */
 export function printHelp() {
   console.log(`Usage: update_pr.js [pr_number_or_current] <title> [body]
-   or: update_pr.js [pr_number_or_current] [--title title] [--body body] [--state open|closed]
+   or: update_pr.js [pr_number_or_current] [--title title] [--body body] [--body-file path] [--state open|closed]
 
 Arguments:
   pr_number_or_current         PR number, URL, or 'current' (default: 'current')
@@ -152,6 +201,7 @@ Arguments:
 Options:
   -t, --title <text>           Set the pull request title
   -b, --body <text>            Set the pull request body
+  -F, --body-file <path>       Read pull request body from file
   -s, --state <open|closed>    Update pull request state ('open' or 'closed')
   -h, --help                   Show this help message
 
@@ -161,31 +211,59 @@ Environment Variables:
 `);
 }
 
-async function main() {
-  const args = process.argv.slice(2);
+/**
+ * CLI execution handler for update_pr.js.
+ * @param {Array<string>} [args]
+ * @param {object} [deps]
+ * @returns {Promise<{exitCode: number, updated?: object, error?: Error}>}
+ */
+export async function runCli(args = process.argv.slice(2), deps = {}) {
+  const log = deps.log || console.log;
+  const error = deps.error || console.error;
+  const readFile = deps.readFile || fs.readFile;
+  const getRepo = deps.getRepoDetails || getRepoDetails;
+  const getClient = deps.getOctokit || getOctokit;
+  const findPRFn = deps.findPR || findPR;
+  const updatePRFn = deps.updatePR || updatePR;
+
   if (args.includes("-h") || args.includes("--help")) {
     printHelp();
-    process.exit(0);
+    return { exitCode: 0 };
   }
 
-  const { prTarget, title, body, state } = parseUpdateArgs(args);
+  const parsed = parseUpdateArgs(args);
+  if (parsed.error) {
+    error(`❌ Error: ${parsed.error}`);
+    return { exitCode: 1, error: new Error(parsed.error) };
+  }
+  const { prTarget, title, bodyFile, state } = parsed;
+  let body = parsed.body;
+
+  if (bodyFile && body === undefined) {
+    try {
+      body = await readFile(bodyFile, "utf8");
+    } catch (err) {
+      error(`❌ Error reading body file '${bodyFile}': ${err.message}`);
+      return { exitCode: 1, error: err };
+    }
+  }
 
   if (title === undefined && body === undefined && state === undefined) {
-    console.error(
+    error(
       "Usage: update_pr.js [pr_number_or_current] <title_or_empty> [body_or_empty]",
     );
-    console.error(
-      "   or: update_pr.js [pr_number_or_current] [--title title] [--body body] [--state open|closed]",
+    error(
+      "   or: update_pr.js [pr_number_or_current] [--title title] [--body body] [--body-file path] [--state open|closed]",
     );
-    process.exit(1);
+    return { exitCode: 1, error: new Error("Missing update parameters") };
   }
 
-  const { owner, repo } = await getRepoDetails();
-  const octokit = await getOctokit();
+  const { owner, repo } = await getRepo();
+  const octokit = await getClient();
 
   let prNumber;
   try {
-    const pr = await findPR({
+    const pr = await findPRFn({
       octokit,
       owner,
       repo,
@@ -193,12 +271,12 @@ async function main() {
     });
     prNumber = pr.number;
   } catch (err) {
-    console.error(`❌ Error: ${err.message}`);
-    process.exit(1);
+    error(`❌ Error: ${err.message}`);
+    return { exitCode: 1, error: err };
   }
 
   try {
-    const updated = await updatePR({
+    const updated = await updatePRFn({
       octokit,
       owner,
       repo,
@@ -207,12 +285,20 @@ async function main() {
       body,
       state,
     });
-    console.log(
+    log(
       `✅ Successfully updated PR #${updated.number}: "${updated.title}" (State: ${updated.state})`,
     );
+    return { exitCode: 0, updated };
   } catch (err) {
-    console.error(`❌ Error updating PR: ${err.message}`);
-    process.exit(1);
+    error(`❌ Error updating PR: ${err.message}`);
+    return { exitCode: 1, error: err };
+  }
+}
+
+async function main() {
+  const res = await runCli(process.argv.slice(2));
+  if (res.exitCode !== 0) {
+    process.exit(res.exitCode);
   }
 }
 

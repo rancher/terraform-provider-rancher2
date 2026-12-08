@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs/promises";
 import path from "node:path";
 import { simpleGit } from "simple-git";
 import { isExcludedByAIExclude } from "./read-ignored-file.js";
@@ -34,13 +35,11 @@ export async function stageFiles({
       .split("\n")
       .map((l) => l.trim().replace(/^"(.*)"$/, "$1"))
       .filter(Boolean);
-    targets = [...targets, ...listed];
+    targets = [...new Set([...targets, ...listed])];
     if (targets.length === 0) {
       return [];
     }
   }
-
-  targets = [...new Set(targets)];
 
   if (targets.length === 0) {
     throw new Error("No files specified to stage.");
@@ -58,9 +57,38 @@ export async function stageFiles({
     }),
   );
 
-  for (let i = 0; i < targets.length; i += 100) {
-    const chunk = targets.slice(i, i + 100);
-    await git.add(["--", ...chunk]);
+  try {
+    await git.add(targets);
+  } catch (err) {
+    if (err.message && err.message.includes("did not match any files")) {
+      const existing = [];
+      const missing = [];
+      await Promise.all(
+        targets.map(async (file) => {
+          const fullPath = path.isAbsolute(file)
+            ? file
+            : path.resolve(root, file);
+          try {
+            await fs.lstat(fullPath);
+            existing.push(file);
+          } catch (statErr) {
+            if (statErr.code === "ENOENT" || statErr.code === "ENOTDIR") {
+              missing.push(file);
+            } else {
+              throw statErr;
+            }
+          }
+        }),
+      );
+      if (existing.length > 0) {
+        await git.add(existing);
+      }
+      if (missing.length > 0) {
+        await git.raw(["rm", "--ignore-unmatch", "--", ...missing]);
+      }
+    } else {
+      throw err;
+    }
   }
   return targets;
 }
@@ -82,30 +110,30 @@ Options:
 
 async function main() {
   const rawArgs = process.argv.slice(2);
-  const dashDashIdx = rawArgs.indexOf("--");
-  const optArgs = dashDashIdx !== -1 ? rawArgs.slice(0, dashDashIdx) : rawArgs;
-  const postDashArgs = dashDashIdx !== -1 ? rawArgs.slice(dashDashIdx + 1) : [];
-
-  if (optArgs.includes("-h") || optArgs.includes("--help")) {
+  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
     printHelp();
     process.exit(0);
   }
 
-  if (rawArgs.length === 0) {
+  const args = process.argv.slice(2);
+  if (args.length === 0) {
     console.error(
       "Usage: stage-files.js <file1> [file2...] | --all | --include-untracked",
     );
     process.exit(1);
   }
 
-  const all = optArgs.includes("--all") || optArgs.includes("-A");
+  const all = args.includes("--all") || args.includes("-A");
   const includeUntracked =
-    optArgs.includes("--include-untracked") || optArgs.includes("-u");
-  const preDashFiles = optArgs.filter(
+    args.includes("--include-untracked") || args.includes("-u");
+  const files = args.filter(
     (a) =>
-      a !== "--all" && a !== "-A" && a !== "--include-untracked" && a !== "-u",
+      a !== "--all" &&
+      a !== "-A" &&
+      a !== "--include-untracked" &&
+      a !== "-u" &&
+      a !== "--",
   );
-  const files = [...preDashFiles, ...postDashArgs];
 
   try {
     const staged = await stageFiles({ files, all, includeUntracked });

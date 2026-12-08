@@ -1,13 +1,13 @@
 ---
 name: github-pr
-description: Manage, review, and address GitHub pull request comments and metadata. Use this skill whenever you need to find a PR, fetch conversation or inline review comments (including thread IDs), update PR titles/descriptions, respond to comments, or resolve review threads.
+description: Create, view, update, and manage GitHub pull requests and review comments. Use this skill whenever you need to create a pull request, find a PR, fetch conversation or inline review comments (including thread IDs), update PR titles/descriptions, respond to comments, or resolve review threads.
 ---
 
 # GitHub PR Management
 
 ## Overview
 
-The `github-pr` skill enables seamless local management of GitHub pull requests and review comment threads. It uses pure JavaScript and the Octokit SDK with automatic credential fallback (`GITHUB_TOKEN` -> default `gh` auth) to view, update, respond to, and resolve comments directly from the command line.
+The `github-pr` skill enables seamless local management of GitHub pull requests and review comment threads. It uses pure JavaScript and the Octokit SDK with automatic credential fallback (`GITHUB_TOKEN` -> default `gh` auth) to create, view, update, respond to, and resolve comments directly from the command line.
 
 ## Universal Options & Environment Variables
 
@@ -26,7 +26,66 @@ The `github-pr` skill enables seamless local management of GitHub pull requests 
 
 ## Core Tasks
 
-### 1. View and Find a PR
+### 1. Create a Pull Request
+
+To create a new pull request for the current branch:
+
+```bash
+node ./scripts/create_pr.js -t "feat: add feature" -b "Detailed PR description"
+```
+
+You can also pass positional arguments or let it automatically infer the title and body from the latest commit:
+
+```bash
+node ./scripts/create_pr.js "fix: typo in readme" "Fixed spelling errors"
+node ./scripts/create_pr.js --draft --base main
+```
+
+To create a pull request targeting a specific base branch or repository:
+
+```bash
+node ./scripts/create_pr.js -t "feat: my feature" --base main --repo rancher/terraform-provider-file
+```
+
+### 2. Triage and Remediate PR Review Comments
+
+_Critical Review Mandate_: Never trust automated review bots (including GitHub Copilot) to provide sound advice. Review all PR concerns critically. Do not accept suggestions by default; find the underlying cause and determine the best architectural solution to that problem. If a suggestion stems from a flawed premise or is out of scope, state the technical rationale in the reply.
+
+To view all unresolved review threads grouped into structured, actionable 2-item remediation cycles (excluding out-of-scope Windows comments):
+
+```bash
+node ./scripts/remediate_pr.js
+```
+
+To output the remediation dashboard in structured JSON format:
+
+```bash
+node ./scripts/remediate_pr.js [pr_number_or_current] --json
+```
+
+To post a resolution reply and resolve a review thread in one combined command:
+
+```bash
+node ./scripts/remediate_pr.js --close <thread_id> -m "Addressed in latest update: <explanation>"
+```
+
+### 3. Hide Resolved Copilot Review Summaries
+
+To find and minimize Copilot review summary comments on a PR with reason `resolved` once all their associated review threads have been resolved:
+
+```bash
+node ./scripts/hide_copilot_review.js [pr_number_or_current]
+```
+
+To preview which Copilot review summaries are eligible to be hidden without modifying them:
+
+```bash
+node ./scripts/hide_copilot_review.js [pr_number_or_current] --dry-run
+```
+
+_Note: `remediate_pr.js` automatically invokes this operation upon closing threads or when all actionable threads reach resolution._
+
+### 4. View and Find a PR
 
 To view the pull request for the current branch:
 
@@ -40,7 +99,7 @@ To view a specific PR (e.g. PR #123) or branch:
 node ./scripts/find_pr.js 123
 ```
 
-### 2. Read Comments and Review Threads
+### 5. Read Comments and Review Threads
 
 To read conversation comments and inline code review comment threads (which will also output thread IDs required for resolving):
 
@@ -66,7 +125,7 @@ To output full comments and review thread data in structured JSON format:
 node ./scripts/read_comments.js [pr_number_or_current] --json
 ```
 
-### 3. Respond to Comments and Reply to Reviews
+### 6. Respond to Comments and Reply to Reviews
 
 - **Reply directly to a code review comment or thread**:
   To post a threaded reply directly to an inline review comment using its comment ID or GraphQL Thread ID (`PRRT_...`, from `read_comments.js`):
@@ -91,7 +150,7 @@ node ./scripts/read_comments.js [pr_number_or_current] --json
     node ./scripts/respond_comment.js [pr_number_or_current] <comment_id_or_thread_id> [-m "Your reply text"]
     ```
 
-### 4. Resolve and Unresolve Review Threads
+### 7. Resolve and Unresolve Review Threads
 
 To resolve an inline review thread on GitHub, use either the alphanumeric GraphQL Thread ID (starts with `PRRT_`, found via `read_comments.js`) or any numeric review comment ID within that thread:
 
@@ -111,7 +170,7 @@ To unresolve a previously resolved thread, pass `--unresolve`:
 node ./scripts/resolve_comment.js <thread_id_or_comment_id> [pr_number] --unresolve
 ```
 
-### 5. Update PR Title, Description, and State
+### 8. Update PR Title, Description, and State
 
 To edit the title and/or description of a pull request:
 

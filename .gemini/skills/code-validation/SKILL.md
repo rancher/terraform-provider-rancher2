@@ -112,6 +112,20 @@ For advanced options, custom modes, or skipping steps:
 node .gemini/skills/code-validation/scripts/validate.js --lint-mode eslint --skip-test
 ```
 
+### 5. Non-Interactive Orchestrator Code Review
+
+To execute the multi-agent Ralph review loop non-interactively against the active plan (`plans/current.md`):
+
+```bash
+node .gemini/skills/code-validation/scripts/review.js
+```
+
+To auto-commit changes upon successful review convergence:
+
+```bash
+node .gemini/skills/code-validation/scripts/review.js --auto-commit
+```
+
 ## Additional Documentation
 
 - For in-depth descriptions of each linting mode, test suite, and troubleshooting guidance, consult [validation-modes.md](references/validation-modes.md).

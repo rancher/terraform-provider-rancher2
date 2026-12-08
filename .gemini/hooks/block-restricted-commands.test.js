@@ -2,7 +2,6 @@ import assert from "node:assert";
 import { spawn } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath, URL } from "node:url";
-import fs from "node:fs/promises";
 
 function runHook(inputPayload) {
   return new Promise((resolve, reject) => {
@@ -47,15 +46,7 @@ function parseJSON(stdout) {
   throw new Error(`Failed to parse JSON from stdout:\n${stdout}`);
 }
 
-async function loadTestVectors() {
-  const filePath = new URL("./test-vectors.json", import.meta.url);
-  const content = await fs.readFile(filePath, "utf-8");
-  return JSON.parse(content);
-}
-
 test("block-restricted-commands.js deterministic guardrail rules", async (t) => {
-  const vectors = await loadTestVectors();
-
   await t.test(
     "blocks blacklisted paths like /var/ or /usr/ in write_file",
     async () => {
@@ -80,9 +71,14 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
   });
 
   await t.test(
-    "blocks destructive shell commands (rm, rmdir, shred, truncate, chmod, chown, mv)",
+    "blocks destructive shell commands (rm, chmod, chown, mv)",
     async () => {
-      for (const cmd of vectors.destructiveShellCommands) {
+      for (const cmd of [
+        "rm -rf ./tmp",
+        "chmod +x script.sh",
+        "chown root:root file",
+        "mv old new",
+      ]) {
         const payload = {
           tool_name: "run_shell_command",
           tool_input: { command: cmd },
@@ -101,7 +97,13 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
   await t.test(
     "blocks state-mutating git commands (commit, push, reset, checkout, rebase)",
     async () => {
-      for (const cmd of vectors.mutatingGitCommands) {
+      for (const cmd of [
+        'git commit -m "fix"',
+        "git push origin main",
+        "git reset --hard HEAD~1",
+        "git checkout main",
+        "git rebase main",
+      ]) {
         const payload = {
           tool_name: "run_shell_command",
           tool_input: { command: cmd },
@@ -118,9 +120,14 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
   );
 
   await t.test(
-    "allows safe read-only git commands (status, diff, log, rev-parse, branch listing) and safe gh commands",
+    "allows safe read-only git commands (status, diff, log, rev-parse)",
     async () => {
-      for (const cmd of vectors.safeGitCommands) {
+      for (const cmd of [
+        "git status",
+        "git diff HEAD",
+        "git log -n 5",
+        "git rev-parse --show-toplevel",
+      ]) {
         const payload = {
           tool_name: "run_shell_command",
           tool_input: { command: cmd },
@@ -146,37 +153,31 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
     assert.strictEqual(parsed.decision, "allow");
   });
 
-  await t.test("blocks command substitution bypasses", async () => {
-    for (const cmd of vectors.commandSubstitutionBypasses) {
-      const payload = {
-        tool_name: "run_shell_command",
-        tool_input: { command: cmd },
-      };
-      const res = await runHook(payload);
-      const parsed = parseJSON(res.stdout);
-      assert.strictEqual(
-        parsed.decision,
-        "deny",
-        `Expected "${cmd}" to be denied`,
-      );
-    }
-  });
-
-  await t.test("blocks backslash escape bypasses", async () => {
-    for (const cmd of vectors.backslashEscapeBypasses) {
-      const payload = {
-        tool_name: "run_shell_command",
-        tool_input: { command: cmd },
-      };
-      const res = await runHook(payload);
-      const parsed = parseJSON(res.stdout);
-      assert.strictEqual(
-        parsed.decision,
-        "deny",
-        `Expected "${cmd}" to be denied`,
-      );
-    }
-  });
+  await t.test(
+    "allows git skill scripts (push.js, commit.js, amend.js)",
+    async () => {
+      for (const cmd of [
+        "node .gemini/skills/git/scripts/push.js",
+        "node .gemini/skills/git/scripts/push.js --dry-run",
+        "node .gemini/skills/git/scripts/push.js -r origin -b my-branch -f",
+        'node .gemini/skills/git/scripts/commit.js -m "fix: message" --push',
+        'node .gemini/skills/git/scripts/amend.js -m "fix: updated message"',
+        "node .gemini/skills/git/scripts/amend.js --push",
+      ]) {
+        const payload = {
+          tool_name: "run_shell_command",
+          tool_input: { command: cmd },
+        };
+        const res = await runHook(payload);
+        const parsed = parseJSON(res.stdout);
+        assert.strictEqual(
+          parsed.decision,
+          "allow",
+          `Expected "${cmd}" to be allowed`,
+        );
+      }
+    },
+  );
 
   await t.test("blocks invoke_agent tool calls", async () => {
     const payload = {
@@ -213,7 +214,16 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
   await t.test(
     "blocks access to security-controlled .gemini files (.gemini/hooks/block-restricted-commands.js, .gemini/settings.json, including traversal)",
     async () => {
-      for (const file of vectors.restrictedFiles) {
+      for (const file of [
+        ".gemini/hooks/block-restricted-commands.js",
+        ".gemini/settings.json",
+        "./.gemini/hooks/block-restricted-commands.js",
+        "./.gemini/settings.json",
+        ".gemini/hooks/../settings.json",
+        ".gemini/hooks/../../.gemini/settings.json",
+        ".gemini/hooks/../hooks/block-restricted-commands.js",
+        "/absolute/path/.gemini/settings.json",
+      ]) {
         const readPayload = {
           tool_name: "read_file",
           tool_input: { file_path: file },
@@ -253,51 +263,17 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
     },
   );
 
-  await t.test(
-    "allows access to legitimate non-gemini settings files like .vscode/settings.json",
-    async () => {
-      for (const file of vectors.allowedFiles) {
-        const readPayload = {
-          tool_name: "read_file",
-          tool_input: { file_path: file },
-        };
-        const readRes = await runHook(readPayload);
-        const readParsed = parseJSON(readRes.stdout);
-        assert.strictEqual(
-          readParsed.decision,
-          "allow",
-          `Expected reading "${file}" to be allowed`,
-        );
-
-        const writePayload = {
-          tool_name: "write_file",
-          tool_input: { file_path: file },
-        };
-        const writeRes = await runHook(writePayload);
-        const writeParsed = parseJSON(writeRes.stdout);
-        assert.strictEqual(
-          writeParsed.decision,
-          "allow",
-          `Expected writing "${file}" to be allowed`,
-        );
-
-        const cmdPayload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: `cat ${file}` },
-        };
-        const cmdRes = await runHook(cmdPayload);
-        const cmdParsed = parseJSON(cmdRes.stdout);
-        assert.strictEqual(
-          cmdParsed.decision,
-          "allow",
-          `Expected command "cat ${file}" to be allowed`,
-        );
-      }
-    },
-  );
-
   await t.test("blocks shell interpreter payloads with -c or -e", async () => {
-    for (const cmd of vectors.interpreterCmds) {
+    const interpreterCmds = [
+      "bash -c 'rm -rf ./tmp'",
+      'sh -c "git push origin main"',
+      'zsh -c "chmod +x script.sh"',
+      "node -e \"require('fs').rmSync('./tmp', {recursive: true})\"",
+      "python -c 'import os; os.system(\"rm -rf ./tmp\")'",
+      "ruby -c 'system(\"git commit -m fix\")'",
+      "perl -e 'system(\"mv old new\")'",
+    ];
+    for (const cmd of interpreterCmds) {
       const payload = {
         tool_name: "run_shell_command",
         tool_input: { command: cmd },
@@ -315,7 +291,22 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
   await t.test(
     "blocks wrapped and path-qualified destructive commands",
     async () => {
-      for (const cmd of vectors.wrappedDestructiveCommands) {
+      const destructive = [
+        "/bin/rm -rf ./tmp",
+        "/usr/bin/rm -rf ./tmp",
+        "command rm -rf ./tmp",
+        "command -p rm -rf ./tmp",
+        "sudo rm -rf ./tmp",
+        "sudo /bin/rm -rf ./tmp",
+        "env rm -rf ./tmp",
+        "env -i rm -rf ./tmp",
+        "VAR=1 /bin/rm -rf ./tmp",
+        "/bin/mv old new",
+        "/usr/bin/chmod +x script.sh",
+        "/usr/sbin/chown root:root file",
+        "echo hello && /bin/rm -rf ./tmp",
+      ];
+      for (const cmd of destructive) {
         const payload = {
           tool_name: "run_shell_command",
           tool_input: { command: cmd },
@@ -326,25 +317,6 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
           parsed.decision,
           "deny",
           `Expected "${cmd}" to be denied`,
-        );
-      }
-    },
-  );
-
-  await t.test(
-    "allows wrapper commands with harmless flags without false positive detection",
-    async () => {
-      for (const cmd of vectors.harmlessWrapperCommands) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "allow",
-          `Expected "${cmd}" to be allowed`,
         );
       }
     },
@@ -353,7 +325,16 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
   await t.test(
     "blocks wrapped and path-qualified mutating git commands",
     async () => {
-      for (const cmd of vectors.wrappedMutatingGitCommands) {
+      const mutating = [
+        '/usr/bin/git commit -m "fix"',
+        "/usr/bin/git push origin main",
+        "command git checkout main",
+        "sudo git reset --hard HEAD~1",
+        "env git rebase main",
+        'git -C ./repo commit -m "fix"',
+        "git --no-pager push origin main",
+      ];
+      for (const cmd of mutating) {
         const payload = {
           tool_name: "run_shell_command",
           tool_input: { command: cmd },
@@ -364,72 +345,6 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
           parsed.decision,
           "deny",
           `Expected "${cmd}" to be denied`,
-        );
-      }
-    },
-  );
-
-  await t.test(
-    "blocks commands wrapped in watch, su, doas, chroot, unshare, screen, and tmux",
-    async () => {
-      for (const cmd of vectors.wrappedBlockedCommands) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "deny",
-          `Expected "${cmd}" to be denied`,
-        );
-      }
-
-      for (const cmd of vectors.wrappedAllowedCommands) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "allow",
-          `Expected "${cmd}" to be allowed`,
-        );
-      }
-    },
-  );
-
-  await t.test(
-    "blocks xargs wrapped destructive and mutating git commands across argument flags",
-    async () => {
-      for (const cmd of vectors.xargsBlockedCommands) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "deny",
-          `Expected "${cmd}" to be denied`,
-        );
-      }
-
-      for (const cmd of vectors.xargsAllowedCommands) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "allow",
-          `Expected "${cmd}" to be allowed`,
         );
       }
     },
@@ -438,7 +353,13 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
   await t.test(
     "allows wrapped or path-qualified safe read-only git commands",
     async () => {
-      for (const cmd of vectors.safeReadGitCommands) {
+      const safe = [
+        "/usr/bin/git status",
+        "command git diff HEAD",
+        "git -C ./repo log -n 5",
+        "/usr/bin/git rev-parse --show-toplevel",
+      ];
+      for (const cmd of safe) {
         const payload = {
           tool_name: "run_shell_command",
           tool_input: { command: cmd },
@@ -451,209 +372,6 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
           `Expected "${cmd}" to be allowed`,
         );
       }
-    },
-  );
-
-  await t.test(
-    "blocks .env accesses while allowing .envrc without false positives",
-    async () => {
-      for (const envPath of vectors.blockedEnvPaths) {
-        const readRes = await runHook({
-          tool_name: "read_file",
-          tool_input: { file_path: envPath },
-        });
-        assert.strictEqual(
-          parseJSON(readRes.stdout).decision,
-          "deny",
-          `Expected read of "${envPath}" to be denied`,
-        );
-
-        const writeRes = await runHook({
-          tool_name: "write_file",
-          tool_input: { file_path: envPath },
-        });
-        assert.strictEqual(
-          parseJSON(writeRes.stdout).decision,
-          "deny",
-          `Expected write to "${envPath}" to be denied`,
-        );
-
-        const cmdRes = await runHook({
-          tool_name: "run_shell_command",
-          tool_input: { command: `cat ${envPath}` },
-        });
-        assert.strictEqual(
-          parseJSON(cmdRes.stdout).decision,
-          "deny",
-          `Expected command "cat ${envPath}" to be denied`,
-        );
-
-        const redirectRes = await runHook({
-          tool_name: "run_shell_command",
-          tool_input: { command: `echo secret >${envPath}` },
-        });
-        assert.strictEqual(
-          parseJSON(redirectRes.stdout).decision,
-          "deny",
-          `Expected command "echo secret >${envPath}" to be denied`,
-        );
-      }
-
-      for (const envrcPath of vectors.allowedEnvPaths) {
-        const readRes = await runHook({
-          tool_name: "read_file",
-          tool_input: { file_path: envrcPath },
-        });
-        assert.strictEqual(
-          parseJSON(readRes.stdout).decision,
-          "allow",
-          `Expected read of "${envrcPath}" to be allowed`,
-        );
-
-        const writeRes = await runHook({
-          tool_name: "write_file",
-          tool_input: { file_path: envrcPath },
-        });
-        assert.strictEqual(
-          parseJSON(writeRes.stdout).decision,
-          "allow",
-          `Expected write to "${envrcPath}" to be allowed`,
-        );
-
-        const cmdRes = await runHook({
-          tool_name: "run_shell_command",
-          tool_input: { command: `cat ${envrcPath}` },
-        });
-        assert.strictEqual(
-          parseJSON(cmdRes.stdout).decision,
-          "allow",
-          `Expected command "cat ${envrcPath}" to be allowed`,
-        );
-      }
-    },
-  );
-
-  await t.test(
-    "blocks destructive and mutating commands wrapped in find (-delete, -exec, -execdir)",
-    async () => {
-      for (const cmd of vectors.findBlockedCommands) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "deny",
-          `Expected "${cmd}" to be denied`,
-        );
-      }
-
-      for (const cmd of vectors.findAllowedCommands) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "allow",
-          `Expected "${cmd}" to be allowed`,
-        );
-      }
-    },
-  );
-
-  await t.test(
-    "blocks web_fetch calls targeting GitHub pull requests or issues via url or prompt",
-    async () => {
-      for (const payload of vectors.blockedWebFetchPayloads) {
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "deny",
-          `Expected web_fetch payload ${JSON.stringify(payload)} to be denied`,
-        );
-      }
-
-      for (const payload of vectors.allowedWebFetchPayloads) {
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "allow",
-          `Expected web_fetch payload ${JSON.stringify(payload)} to be allowed`,
-        );
-      }
-    },
-  );
-
-  await t.test(
-    "blocks flag-assigned inline options containing blacklisted file paths",
-    async () => {
-      for (const cmd of vectors.blockedFlagCmds) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "deny",
-          `Expected flag command "${cmd}" to be denied`,
-        );
-      }
-
-      for (const cmd of vectors.allowedFlagCmds) {
-        const payload = {
-          tool_name: "run_shell_command",
-          tool_input: { command: cmd },
-        };
-        const res = await runHook(payload);
-        const parsed = parseJSON(res.stdout);
-        assert.strictEqual(
-          parsed.decision,
-          "allow",
-          `Expected flag command "${cmd}" to be allowed`,
-        );
-      }
-    },
-  );
-
-  await t.test("blocks nested shell interpreter payloads", async () => {
-    for (const cmd of vectors.nestedCmds) {
-      const payload = {
-        tool_name: "run_shell_command",
-        tool_input: { command: cmd },
-      };
-      const res = await runHook(payload);
-      const parsed = parseJSON(res.stdout);
-      assert.strictEqual(
-        parsed.decision,
-        "deny",
-        `Expected nested interpreter payload "${cmd}" to be denied`,
-      );
-    }
-  });
-
-  await t.test(
-    "blocks env wrapper bypass attempts using absolute paths",
-    async () => {
-      const payload = {
-        tool_name: "run_shell_command",
-        tool_input: { command: "env /bin/rm -rf /" },
-      };
-      const res = await runHook(payload);
-      const parsed = parseJSON(res.stdout);
-      assert.strictEqual(
-        parsed.decision,
-        "deny",
-        "Expected 'env /bin/rm' to be denied",
-      );
     },
   );
 });

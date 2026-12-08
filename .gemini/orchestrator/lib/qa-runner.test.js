@@ -2,6 +2,7 @@ import assert from "node:assert";
 import { Buffer } from "node:buffer";
 import test from "node:test";
 
+import { isFileInReviewScope, parseOrchestratorArgs } from "../orchestrator.js";
 import { runQAPipeline } from "./qa-runner.js";
 
 test("runQAPipeline execution flow and concurrency rules", async (t) => {
@@ -18,8 +19,8 @@ test("runQAPipeline execution flow and concurrency rules", async (t) => {
 
       assert.strictEqual(result.success, true);
       assert.deepStrictEqual(executedCommands.sort(), [
-        `${process.execPath} .gemini/skills/code-validation/scripts/lint.js all`,
-        `${process.execPath} .gemini/skills/code-validation/scripts/test.js all`,
+        "node .gemini/skills/code-validation/scripts/lint.js all",
+        "node .gemini/skills/code-validation/scripts/test.js all",
       ]);
     },
   );
@@ -49,7 +50,7 @@ test("runQAPipeline execution flow and concurrency rules", async (t) => {
       assert.strictEqual(result.success, true);
       assert.strictEqual(
         callOrder[0],
-        `${process.execPath} .gemini/skills/code-validation/scripts/lint.js all --fix`,
+        "node .gemini/skills/code-validation/scripts/lint.js all --fix",
       );
       assert.strictEqual(callOrder.length, 3);
       assert.ok(result.stdout.includes("fixed files"));
@@ -139,29 +140,167 @@ test("runQAPipeline execution flow and concurrency rules", async (t) => {
       assert.strictEqual(typeof result.stderr, "string");
     },
   );
+});
+
+test("parseOrchestratorArgs CLI argument parsing", async (t) => {
+  await t.test(
+    "enables autoCommit and disables noCommit when --non-interactive and --auto-commit are combined",
+    () => {
+      const opts = parseOrchestratorArgs([
+        "-u",
+        "1",
+        "--non-interactive",
+        "--auto-commit",
+      ]);
+      assert.strictEqual(opts.useCase, "1");
+      assert.strictEqual(opts.nonInteractive, true);
+      assert.strictEqual(opts.autoCommit, true);
+      assert.strictEqual(opts.noCommit, false);
+      assert.strictEqual(opts.approvePlan, true);
+    },
+  );
 
   await t.test(
-    "passes repository root working directory to runner options",
-    async () => {
-      const capturedOptions = [];
-      const mockExec = async (cmd, options) => {
-        capturedOptions.push({ cmd, options });
-        return { stdout: "ok", stderr: "" };
-      };
+    "defaults noCommit to true when --non-interactive is used without --auto-commit",
+    () => {
+      const opts = parseOrchestratorArgs(["-u", "1", "--non-interactive"]);
+      assert.strictEqual(opts.nonInteractive, true);
+      assert.strictEqual(opts.noCommit, true);
+      assert.strictEqual(opts.autoCommit, false);
+    },
+  );
 
-      const customCwd = "/custom/repo/root";
-      const result = await runQAPipeline({
-        fix: true,
-        execFn: mockExec,
-        cwd: customCwd,
-      });
+  await t.test(
+    "rejects conflicting --no-commit and --auto-commit flags with error",
+    () => {
+      const opts = parseOrchestratorArgs([
+        "-u",
+        "1",
+        "--no-commit",
+        "--auto-commit",
+      ]);
+      assert.ok(
+        opts.error &&
+          opts.error.includes(
+            "Cannot specify both --no-commit and --auto-commit simultaneously",
+          ),
+      );
+    },
+  );
 
-      assert.strictEqual(result.success, true);
-      assert.strictEqual(capturedOptions.length, 3);
-      for (const call of capturedOptions) {
-        assert.strictEqual(call.options.cwd, customCwd);
-        assert.strictEqual(call.options.maxBuffer, 10 * 1024 * 1024);
-      }
+  await t.test(
+    "rejects conflicting --skip-commit and --auto-commit flags with error",
+    () => {
+      const opts = parseOrchestratorArgs([
+        "-u",
+        "1",
+        "--skip-commit",
+        "--auto-commit",
+      ]);
+      assert.ok(
+        opts.error &&
+          opts.error.includes(
+            "Cannot specify both --no-commit and --auto-commit simultaneously",
+          ),
+      );
+    },
+  );
+
+  await t.test(
+    "keeps nonInteractive false when --yes or --no-commit is passed without --non-interactive",
+    () => {
+      const optsYes = parseOrchestratorArgs(["-u", "1", "--yes"]);
+      assert.strictEqual(optsYes.nonInteractive, false);
+      assert.strictEqual(optsYes.approvePlan, true);
+
+      const optsNoCommit = parseOrchestratorArgs(["-u", "1", "--no-commit"]);
+      assert.strictEqual(optsNoCommit.nonInteractive, false);
+      assert.strictEqual(optsNoCommit.noCommit, true);
+    },
+  );
+});
+
+test("isFileInReviewScope review scope filtering", async (t) => {
+  await t.test("returns true when scope is null or undefined", () => {
+    assert.strictEqual(isFileInReviewScope("any/file.js", null), true);
+    assert.strictEqual(isFileInReviewScope("any/file.js", undefined), true);
+  });
+
+  await t.test("matches exact file paths in scope", () => {
+    const scope = new Set(["src/index.js", "README.md"]);
+    assert.strictEqual(isFileInReviewScope("src/index.js", scope), true);
+    assert.strictEqual(isFileInReviewScope("README.md", scope), true);
+    assert.strictEqual(isFileInReviewScope("src/other.js", scope), false);
+  });
+
+  await t.test(
+    "matches descendant files under directory tokens with trailing slash",
+    () => {
+      const scope = new Set(["new-skill/"]);
+      assert.strictEqual(
+        isFileInReviewScope("new-skill/SKILL.md", scope),
+        true,
+      );
+      assert.strictEqual(
+        isFileInReviewScope("new-skill/scripts/run.js", scope),
+        true,
+      );
+      assert.strictEqual(
+        isFileInReviewScope("other-skill/SKILL.md", scope),
+        false,
+      );
+    },
+  );
+
+  await t.test(
+    "matches descendant files under directory tokens without trailing slash",
+    () => {
+      const scope = new Set(["new-skill"]);
+      assert.strictEqual(
+        isFileInReviewScope("new-skill/SKILL.md", scope),
+        true,
+      );
+      assert.strictEqual(
+        isFileInReviewScope("new-skill/scripts/run.js", scope),
+        true,
+      );
+    },
+  );
+
+  await t.test(
+    "prevents false positive substring matches on similarly named paths",
+    () => {
+      const scope = new Set(["new-skill", "test/dir/"]);
+      assert.strictEqual(
+        isFileInReviewScope("new-skill-extra/file.js", scope),
+        false,
+      );
+      assert.strictEqual(
+        isFileInReviewScope("test/dir-other/file.js", scope),
+        false,
+      );
+    },
+  );
+
+  await t.test(
+    "detects descendant files under out-of-scope untracked directory tokens",
+    () => {
+      const initialUnstagedPaths = new Set(["unrelated-dir/"]);
+      assert.strictEqual(
+        isFileInReviewScope("unrelated-dir/subfile.js", initialUnstagedPaths),
+        true,
+      );
+      assert.strictEqual(
+        isFileInReviewScope(
+          "unrelated-dir/nested/deep.txt",
+          initialUnstagedPaths,
+        ),
+        true,
+      );
+      assert.strictEqual(
+        isFileInReviewScope("related-dir/file.js", initialUnstagedPaths),
+        false,
+      );
     },
   );
 });

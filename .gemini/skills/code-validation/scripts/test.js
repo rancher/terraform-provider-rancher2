@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getRepoRoot, runCommand } from "./utils.js";
@@ -12,7 +11,6 @@ export const SUPPORTED_MODES = [
   "acc-relay",
   "workflow-scripts",
   "agent-scripts",
-  "release-scripts",
   "all",
 ];
 
@@ -55,7 +53,7 @@ export async function findTestFiles(dir) {
   } catch {
     // Ignore unreadable or missing directories
   }
-  return testFiles.sort();
+  return testFiles;
 }
 
 /**
@@ -74,7 +72,6 @@ Modes:
   acc-relay         Run AWS Test Relay acceptance tests (executes 'make testaccrelay')
   workflow-scripts  Run workflow script unit tests via Node test runner
   agent-scripts     Run agent script unit tests via Node test runner
-  release-scripts   Run release automation script unit tests via Node test runner
   all               Run full test suite across all languages (executes 'make test-all')
 
 Options:
@@ -128,38 +125,6 @@ export function parseTestArgs(rawArgs = []) {
 }
 
 /**
- * Executes a callback with an isolated git config environment when GIT_CONFIG_GLOBAL is '/dev/null'.
- * Creates a temporary directory and sets GIT_CONFIG_GLOBAL to a temporary .gitconfig,
- * guaranteeing cleanup in a finally block.
- * @param {Function} callback - Async or sync callback accepting (testEnv)
- * @returns {Promise<any>}
- */
-export async function withIsolatedGitConfig(callback) {
-  const testEnv = { ...process.env };
-  let tempGitConfigDir = null;
-  if (testEnv.GIT_CONFIG_GLOBAL === "/dev/null") {
-    tempGitConfigDir = await fs.mkdtemp(
-      path.join(os.tmpdir(), "gemini-gitconfig-"),
-    );
-    testEnv.GIT_CONFIG_GLOBAL = path.join(tempGitConfigDir, ".gitconfig");
-    await fs.writeFile(testEnv.GIT_CONFIG_GLOBAL, "", "utf8");
-  }
-  try {
-    return await callback(testEnv);
-  } finally {
-    if (tempGitConfigDir) {
-      try {
-        await fs.rm(tempGitConfigDir, { recursive: true, force: true });
-      } catch (err) {
-        console.warn(
-          `⚠️ Failed to clean up temporary git config directory ${tempGitConfigDir}: ${err.message}`,
-        );
-      }
-    }
-  }
-}
-
-/**
  * Executes the test harness asynchronously using standard GNUmakefile targets.
  *
  * @param {object} [options]
@@ -199,33 +164,20 @@ export async function runTest({
         mode,
       };
     }
-    const result = await withIsolatedGitConfig((testEnv) =>
-      commandRunner(process.execPath, ["--test", ...testFiles], {
-        cwd: workingDir,
-        stdio,
-        env: testEnv,
-      }),
+    const result = await commandRunner(
+      process.execPath,
+      ["--test", ...testFiles],
+      { cwd: workingDir, stdio },
     );
     return { ...result, mode };
   }
 
   if (mode === "workflow-scripts") {
-    const candidateDirs = [
-      path.join(repoRoot, ".github/workflows/scripts/tests"),
-      path.join(repoRoot, ".github/workflows/scripts"),
-    ];
-    let testFiles = [];
-    for (const dir of candidateDirs) {
-      try {
-        const files = await findTestFiles(dir);
-        if (files.length > 0) {
-          testFiles = files;
-          break;
-        }
-      } catch {
-        // Continue searching fallback directories
-      }
-    }
+    const workflowTestDir = path.join(
+      repoRoot,
+      ".github/workflows/scripts/tests",
+    );
+    const testFiles = await findTestFiles(workflowTestDir);
     if (testFiles.length === 0) {
       return {
         success: false,
@@ -235,38 +187,10 @@ export async function runTest({
         mode,
       };
     }
-    const result = await withIsolatedGitConfig((testEnv) =>
-      commandRunner(process.execPath, ["--test", ...testFiles], {
-        cwd: workingDir,
-        stdio,
-        env: testEnv,
-      }),
-    );
-    return { ...result, mode };
-  }
-
-  if (mode === "release-scripts") {
-    let testFiles = [];
-    try {
-      testFiles = await findTestFiles(path.join(repoRoot, "scripts"));
-    } catch {
-      // ignore
-    }
-    if (testFiles.length === 0) {
-      return {
-        success: false,
-        code: 1,
-        stdout: "",
-        stderr: "No release script test files found",
-        mode,
-      };
-    }
-    const result = await withIsolatedGitConfig((testEnv) =>
-      commandRunner(process.execPath, ["--test", ...testFiles], {
-        cwd: workingDir,
-        stdio,
-        env: testEnv,
-      }),
+    const result = await commandRunner(
+      process.execPath,
+      ["--test", ...testFiles],
+      { cwd: workingDir, stdio },
     );
     return { ...result, mode };
   }
@@ -278,15 +202,10 @@ export async function runTest({
   });
 
   // Graceful fallback to core C1 targets if extended target is not defined in host Makefile
-  const checkResult = await commandRunner("make", ["-n", makeTarget], {
-    cwd: workingDir,
-    stdio: "pipe",
-  });
   if (
     !result.success &&
-    !checkResult.success &&
-    typeof checkResult.stderr === "string" &&
-    checkResult.stderr.includes("No rule to make target")
+    typeof result.stderr === "string" &&
+    result.stderr.includes("No rule to make target")
   ) {
     if (mode === "compile") {
       result = await commandRunner("make", ["build"], {

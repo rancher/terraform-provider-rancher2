@@ -102,6 +102,8 @@ export async function captureGitState({
   repoRoot = null,
   planPath = null,
   stageBeforeIteration = true,
+  stagedOnly = false,
+  scopedFiles = null,
   execFn = null,
   maxFileSizeBytes = 30 * 1024,
   maxTotalContextBytes = 150 * 1024,
@@ -120,12 +122,17 @@ export async function captureGitState({
     });
   }
 
+  const fileArgs =
+    scopedFiles && Array.isArray(scopedFiles) && scopedFiles.length > 0
+      ? ["--", ...scopedFiles]
+      : [];
+
   // 1. Get git porcelain status
   let status;
   try {
     const { stdout } = await runner(
       "git",
-      ["-c", "core.quotepath=false", "status", "--porcelain"],
+      ["-c", "core.quotepath=false", "status", "--porcelain", ...fileArgs],
       {
         cwd: root,
         maxBuffer: 10 * 1024 * 1024,
@@ -139,22 +146,24 @@ export async function captureGitState({
 
   // 2. Get git diff
   let diff;
+  const baseDiffArgs = [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-color",
+  ];
+  if (stagedOnly) {
+    baseDiffArgs.push("--cached");
+  } else {
+    baseDiffArgs.push("HEAD");
+  }
+
   try {
-    const { stdout } = await runner(
-      "git",
-      [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        "HEAD",
-      ],
-      {
-        cwd: root,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    );
+    const { stdout } = await runner("git", [...baseDiffArgs, ...fileArgs], {
+      cwd: root,
+      maxBuffer: 10 * 1024 * 1024,
+    });
     diff = stdout;
   } catch {
     // If HEAD is unborn or error occurs, fallback to diff against the index (--cached)
@@ -168,6 +177,7 @@ export async function captureGitState({
           "--no-ext-diff",
           "--no-color",
           "--cached",
+          ...fileArgs,
         ],
         {
           cwd: root,
@@ -191,6 +201,7 @@ export async function captureGitState({
             "--no-color",
             "--cached",
             GIT_EMPTY_TREE_HASH,
+            ...fileArgs,
           ],
           {
             cwd: root,
@@ -251,23 +262,25 @@ export async function captureGitState({
 
   // 4. Retrieve modified file paths
   let changedFiles;
+  const baseNameArgs = [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-color",
+    "--name-only",
+  ];
+  if (stagedOnly) {
+    baseNameArgs.push("--cached");
+  } else {
+    baseNameArgs.push("HEAD");
+  }
+
   try {
-    const { stdout } = await runner(
-      "git",
-      [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        "--name-only",
-        "HEAD",
-      ],
-      {
-        cwd: root,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    );
+    const { stdout } = await runner("git", [...baseNameArgs, ...fileArgs], {
+      cwd: root,
+      maxBuffer: 10 * 1024 * 1024,
+    });
     changedFiles = stdout
       .split("\n")
       .map((f) => f.trim())
@@ -285,6 +298,7 @@ export async function captureGitState({
           "--no-color",
           "--name-only",
           "--cached",
+          ...fileArgs,
         ],
         {
           cwd: root,
@@ -309,6 +323,7 @@ export async function captureGitState({
             "--name-only",
             "--cached",
             GIT_EMPTY_TREE_HASH,
+            ...fileArgs,
           ],
           {
             cwd: root,
@@ -1677,29 +1692,29 @@ export async function runRalphLoop(options = {}) {
       const promptText =
         typeof buildPrompt === "function"
           ? await buildPrompt({
-            iteration,
-            maxIterations,
-            stateBefore: currentStateBefore,
-            lastValidation,
-            lastAgentOutput,
-            repoRoot: root,
-            planPath: resolvedPlanPath,
-            activePlan: currentStateBefore.plan,
-            validationCommands,
-            skillsContext,
-          })
+              iteration,
+              maxIterations,
+              stateBefore: currentStateBefore,
+              lastValidation,
+              lastAgentOutput,
+              repoRoot: root,
+              planPath: resolvedPlanPath,
+              activePlan: currentStateBefore.plan,
+              validationCommands,
+              skillsContext,
+            })
           : String(buildPrompt || "");
 
       // Resolve system instructions
       let currentInstructions =
         typeof systemInstructions === "function"
           ? await systemInstructions({
-            iteration,
-            maxIterations,
-            stateBefore: currentStateBefore,
-            lastValidation,
-            skillsContext,
-          })
+              iteration,
+              maxIterations,
+              stateBefore: currentStateBefore,
+              lastValidation,
+              skillsContext,
+            })
           : String(systemInstructions);
 
       if (
@@ -1752,13 +1767,13 @@ export async function runRalphLoop(options = {}) {
     // Deterministic Backpressure: run machine validation if no session error
     let validationResult = sessionError
       ? {
-        success: false,
-        isSessionError: true,
-        sessionError: sessionError.message || String(sessionError),
-        stdout: "",
-        stderr: sessionError.message || String(sessionError),
-        error: sessionError.message || String(sessionError),
-      }
+          success: false,
+          isSessionError: true,
+          sessionError: sessionError.message || String(sessionError),
+          stdout: "",
+          stderr: sessionError.message || String(sessionError),
+          error: sessionError.message || String(sessionError),
+        }
       : { success: true };
     if (!sessionError && typeof validator === "function") {
       logger(`⚙️  Running deterministic validation pipeline...`);
@@ -2045,13 +2060,13 @@ export async function runImplementationRalphLoop(options = {}) {
       ? parsedItems
       : typeof suggestionsText === "string" && suggestionsText.trim()
         ? [
-          {
-            id: 1,
-            severity: "critical",
-            text: suggestionsText.trim(),
-            raw: suggestionsText.trim(),
-          },
-        ]
+            {
+              id: 1,
+              severity: "critical",
+              text: suggestionsText.trim(),
+              raw: suggestionsText.trim(),
+            },
+          ]
         : [];
 
   const totalSuggestions = remaining.length;
@@ -2300,6 +2315,7 @@ export async function runReviewRalphLoop(options = {}) {
     logger: inputLogger = console.log,
     maxIterations = 15,
     maxTurnsPerSession = 20,
+    implementationCaptureState = null,
     ...restOptions
   } = options;
 
@@ -2461,7 +2477,10 @@ export async function runReviewRalphLoop(options = {}) {
       repoRoot: root,
       planPath: resolvedPlanPath,
       skillsContext,
-      captureState: restOptions.captureState || captureGitState,
+      captureState:
+        implementationCaptureState ||
+        restOptions.captureState ||
+        captureGitState,
       detectChange: restOptions.detectChange,
       stageFn: stageFn || restOptions.stageFn,
       rl,

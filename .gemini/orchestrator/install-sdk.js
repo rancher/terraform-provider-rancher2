@@ -33,16 +33,9 @@ async function runCommand(file, args, cwd, extraEnv = {}) {
     "http_proxy",
     "https_proxy",
     "no_proxy",
-    "NODE_AUTH_TOKEN",
   ];
   for (const key of passthroughEnv) {
     if (process.env[key] !== undefined) {
-      cleanEnv[key] = process.env[key];
-    }
-  }
-
-  for (const key of Object.keys(process.env)) {
-    if (key.startsWith("NPM_CONFIG_") && process.env[key] !== undefined) {
       cleanEnv[key] = process.env[key];
     }
   }
@@ -70,22 +63,19 @@ async function runCommand(file, args, cwd, extraEnv = {}) {
 async function main() {
   const repoUrl = "https://github.com/google-gemini/gemini-cli.git";
   const tag = "6a466a7e2fe2b1255752c1e74f69b31f0216084d";
+  const tmpDir = path.join(process.cwd(), ".tmp-gemini-sdk");
 
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const geminiDir = path.resolve(scriptDir, "..");
-  const repoRoot = path.resolve(geminiDir, "..");
-  const tmpDir = path.join(geminiDir, "tmp", ".tmp-gemini-sdk");
+  const destNodeModulesList = [path.join(process.cwd(), "node_modules")];
   const geminiNodeModules = path.join(geminiDir, "node_modules");
-  const destNodeModulesList = [geminiNodeModules];
-
-  try {
-    await fs.access(path.join(repoRoot, "package.json"));
-    const rootNodeModules = path.join(repoRoot, "node_modules");
-    if (rootNodeModules !== geminiNodeModules) {
-      destNodeModulesList.push(rootNodeModules);
+  if (geminiNodeModules !== destNodeModulesList[0]) {
+    try {
+      await fs.access(geminiDir);
+      destNodeModulesList.push(geminiNodeModules);
+    } catch {
+      // ignore
     }
-  } catch {
-    // No root package.json, skip populating root node_modules
   }
 
   // Prepend local bin directories to ensure tools like tsc are directly in PATH

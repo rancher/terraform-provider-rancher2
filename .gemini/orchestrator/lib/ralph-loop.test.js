@@ -317,12 +317,64 @@ test("captureGitState mock execution", async (t) => {
   );
 
   await t.test(
+    "captureGitState uses --cached and scopes diff and status when stagedOnly is true",
+    async () => {
+      const executedCommands = [];
+      const mockExec = async (cmd, args) => {
+        const fullCmd = `${cmd} ${args.join(" ")}`;
+        executedCommands.push(fullCmd);
+        if (fullCmd.includes("status --porcelain")) {
+          return { stdout: "M  staged-file.go\n" };
+        }
+        if (fullCmd.includes("diff") && fullCmd.includes("--name-only")) {
+          return { stdout: "staged-file.go\n" };
+        }
+        if (fullCmd.includes("diff")) {
+          return {
+            stdout:
+              "diff --git a/staged-file.go b/staged-file.go\n+staged change\n",
+          };
+        }
+        return { stdout: "" };
+      };
+
+      const state = await captureGitState({
+        repoRoot: process.cwd(),
+        stageBeforeIteration: false,
+        stagedOnly: true,
+        scopedFiles: ["staged-file.go"],
+        execFn: mockExec,
+      });
+
+      assert.ok(
+        executedCommands.every((c) => !c.includes("HEAD")),
+        "Should not run diff against HEAD",
+      );
+      assert.ok(
+        executedCommands.some(
+          (c) =>
+            c.includes("diff") &&
+            c.includes("--cached") &&
+            c.includes("-- staged-file.go"),
+        ),
+      );
+      assert.ok(
+        executedCommands.some(
+          (c) =>
+            c.includes("status --porcelain") && c.includes("-- staged-file.go"),
+        ),
+      );
+      assert.ok(state.diff.includes("+staged change"));
+    },
+  );
+
+  await t.test(
     "omits content of files exceeding size limit to protect context window",
     async () => {
       const mockExec = async (cmd, args) => {
         const fullCmd = `${cmd} ${args.join(" ")}`;
         if (fullCmd.includes("--name-only")) {
-          return { stdout: "package.json\n" };
+          return { stdout: ".gemini/system.md\n" };
         }
         return { stdout: "" };
       };
@@ -334,7 +386,7 @@ test("captureGitState mock execution", async (t) => {
         execFn: mockExec,
       });
 
-      assert.deepStrictEqual(state.changedFiles, ["package.json"]);
+      assert.deepStrictEqual(state.changedFiles, [".gemini/system.md"]);
       assert.ok(
         state.modifiedFilesContext.includes("[File content omitted: size ("),
       );
@@ -343,7 +395,7 @@ test("captureGitState mock execution", async (t) => {
       );
       assert.ok(
         state.modifiedFilesContext.includes(
-          "Inspect 'package.json' with read_file",
+          "Inspect '.gemini/system.md' with read_file",
         ),
       );
     },
@@ -426,7 +478,7 @@ test("captureGitState mock execution", async (t) => {
     "caps omitted file placeholders at 50 and outputs summary for remaining files",
     async () => {
       // Generate 75 files that point to an existing file so stat/exists succeed
-      const fakeFiles = Array.from({ length: 75 }, () => "package.json");
+      const fakeFiles = Array.from({ length: 75 }, () => ".gemini/system.md");
       const mockExec = async (cmd, args) => {
         const fullCmd = `${cmd} ${args.join(" ")}`;
         if (fullCmd.includes("--name-only")) {
@@ -460,7 +512,7 @@ test("captureGitState mock execution", async (t) => {
     "caps omitted file placeholders globally when many individual files are oversized",
     async () => {
       // Generate 75 files where each file size exceeds maxFileSizeBytes
-      const fakeFiles = Array.from({ length: 75 }, () => "package.json");
+      const fakeFiles = Array.from({ length: 75 }, () => ".gemini/system.md");
       const mockExec = async (cmd, args) => {
         const fullCmd = `${cmd} ${args.join(" ")}`;
         if (fullCmd.includes("--name-only")) {
@@ -494,7 +546,7 @@ test("captureGitState mock execution", async (t) => {
       const mockExec = async (cmd, args) => {
         const fullCmd = `${cmd} ${args.join(" ")}`;
         if (fullCmd.includes("--name-only")) {
-          return { stdout: "../escaping.go\n/etc/passwd\npackage.json\n" };
+          return { stdout: "../escaping.go\n/etc/passwd\n.gemini/system.md\n" };
         }
         return { stdout: "" };
       };
@@ -512,7 +564,7 @@ test("captureGitState mock execution", async (t) => {
         !state.modifiedFilesContext.includes('<file path="/etc/passwd">'),
       );
       assert.ok(
-        state.modifiedFilesContext.includes('<file path="package.json">'),
+        state.modifiedFilesContext.includes('<file path=".gemini/system.md">'),
       );
     },
   );
@@ -712,6 +764,7 @@ test("runRalphLoop core lifecycle and control flow", async (t) => {
       const result = await runRalphLoop({
         requireInitialDiff: true,
         captureState: mockCapture,
+        validator: async () => ({ success: true }),
         sessionRunner: async () => {
           sessionCalled = true;
           return "output";
@@ -3673,6 +3726,71 @@ Validate nil pointer before lookup.
         reviewModelsUsed,
         ["pro-5", "pro-5", "pro-5", "pro-5", "pro-5", "flash-5"],
         "First 5 review iterations must use pro model, iteration 6 switches to flash",
+      );
+    },
+  );
+
+  await t.test(
+    "runReviewRalphLoop uses implementationCaptureState for inner implementation loop when provided",
+    async () => {
+      let outerCaptureCount = 0;
+      let innerCaptureCount = 0;
+
+      const mockOuterCapture = async () => {
+        outerCaptureCount++;
+        return {
+          diff: "staged diff",
+          status: "M main.go",
+          diffHash: "diff-hash-staged",
+          plan: "## Review Plan",
+          changedFiles: ["main.go"],
+          modifiedFilesContext: '<file path="main.go">content</file>',
+        };
+      };
+
+      const mockInnerCapture = async () => {
+        innerCaptureCount++;
+        return {
+          diff: "working tree diff",
+          status: "M main.go",
+          diffHash: `diff-hash-working-${innerCaptureCount}`,
+          plan: "## Review Plan",
+          changedFiles: ["main.go"],
+          modifiedFilesContext: '<file path="main.go">content</file>',
+        };
+      };
+
+      let reviewDone = false;
+      const result = await runReviewRalphLoop({
+        maxIterations: 2,
+        captureState: mockOuterCapture,
+        implementationCaptureState: mockInnerCapture,
+        stageFn: async () => {},
+        sessionRunner: async ({ requestedModel, initialPrompt }) => {
+          if (initialPrompt.includes("senior technical reviewer")) {
+            if (!reviewDone) {
+              reviewDone = true;
+              return "1. [critical] Fix bug\n2. [minor] A\n3. [minor] B\n4. [minor] C\n5. [minor] D";
+            }
+            return "[]";
+          }
+          if (requestedModel === "gemini-3.1-flash-lite") {
+            return JSON.stringify({ critical: 1, medium: 0, minor: 4 });
+          }
+          return '<completed_suggestion id="1">Fixed bug</completed_suggestion>';
+        },
+        validator: async () => ({ success: true }),
+        logger: () => {},
+      });
+
+      assert.strictEqual(result.success, true);
+      assert.ok(
+        outerCaptureCount > 0,
+        "Outer review loop must invoke captureState",
+      );
+      assert.ok(
+        innerCaptureCount > 0,
+        "Inner implementation loop must invoke implementationCaptureState",
       );
     },
   );

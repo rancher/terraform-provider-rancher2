@@ -181,8 +181,8 @@ export async function getRepoDetails() {
       "get-url",
       "upstream",
     ]);
-    const url = stdout.trim();
-    const match = url.match(/[:/]([^/]+)\/([^/.]+)(?:\.git)?$/);
+    const url = stdout.trim().replace(/\.git$/, "");
+    const match = url.match(/[:/]([^/]+)\/([^/]+)$/);
     if (match) {
       return { owner: match[1], repo: match[2] };
     }
@@ -203,8 +203,8 @@ export async function getRepoDetails() {
       "get-url",
       "origin",
     ]);
-    const url = stdout.trim();
-    const match = url.match(/[:/]([^/]+)\/([^/.]+)(?:\.git)?$/);
+    const url = stdout.trim().replace(/\.git$/, "");
+    const match = url.match(/[:/]([^/]+)\/([^/]+)$/);
     if (match) {
       return { owner: match[1], repo: match[2] };
     }
@@ -245,7 +245,8 @@ export async function getHeadOwner() {
         "get-url",
         remote,
       ]);
-      const match = stdout.trim().match(/[:/]([^/]+)\/([^/.]+)(?:\.git)?$/);
+      const url = stdout.trim().replace(/\.git$/, "");
+      const match = url.match(/[:/]([^/]+)\/([^/]+)$/);
       if (match) {
         return match[1];
       }

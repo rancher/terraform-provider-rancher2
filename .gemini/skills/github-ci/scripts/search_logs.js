@@ -1,10 +1,14 @@
 #!/usr/bin/env node
-import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import readline from "node:readline";
-import { logError } from "../../../orchestrator/lib/logger.js";
-import { DEFAULT_PATTERN } from "./constants.js";
+
+const DEFAULT_PATTERN =
+  /\b(error|fail|failure|exception|exit status|fatal|panic)\b/i;
+
+const ANSI_REGEX = new RegExp(
+  String.fromCharCode(27) + "\\[[0-9;]*[a-zA-Z]",
+  "g",
+);
 
 /**
  * Strips ANSI escape codes from terminal output.
@@ -12,7 +16,7 @@ import { DEFAULT_PATTERN } from "./constants.js";
  * @returns {string}
  */
 export function stripAnsi(str) {
-  return str ? str.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "") : "";
+  return str ? str.replace(ANSI_REGEX, "") : "";
 }
 
 /**
@@ -58,13 +62,7 @@ export async function searchLogs({
     if (limit && results.length >= limit) {
       return;
     }
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch (err) {
-      logError(`Error listing directory ${dir}: ${err.message}`);
-      return;
-    }
+    const entries = await fs.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (limit && results.length >= limit) {
         return;
@@ -74,32 +72,23 @@ export async function searchLogs({
         await walk(fullPath);
       } else if (entry.isFile()) {
         try {
-          const fileStream = createReadStream(fullPath, { encoding: "utf8" });
-          const rl = readline.createInterface({
-            input: fileStream,
-            crlfDelay: Infinity,
-          });
-
-          let lineNum = 0;
-          for await (const line of rl) {
-            lineNum++;
+          const content = await fs.readFile(fullPath, "utf8");
+          const lines = content.split("\n");
+          for (let i = 0; i < lines.length; i++) {
             if (limit && results.length >= limit) {
-              rl.close();
-              fileStream.destroy();
               break;
             }
-            const cleanLine = stripAnsi(line);
-            if (regex.test(cleanLine) || regex.test(line)) {
+            const cleanLine = stripAnsi(lines[i]);
+            if (regex.test(cleanLine) || regex.test(lines[i])) {
               results.push({
                 file: path.relative(logsDir, fullPath),
-                line: lineNum,
+                line: i + 1,
                 text: cleanLine.trim(),
               });
             }
           }
-        } catch (err) {
-          // Log errors for better observability, but continue walking to avoid total failure
-          logError(`Error processing file ${fullPath}: ${err.message}`);
+        } catch {
+          // Ignore binary or unreadable files
         }
       }
     }
@@ -169,7 +158,7 @@ async function main() {
   const { logsDir, pattern: customPattern, limit } = parseSearchArgs(args);
 
   if (!logsDir) {
-    logError(
+    console.error(
       "Usage: search_logs.js <logs_directory> [regex_pattern] [-n limit]",
     );
     process.exit(1);
@@ -178,11 +167,11 @@ async function main() {
   try {
     const stat = await fs.stat(logsDir);
     if (!stat.isDirectory()) {
-      logError(`'${logsDir}' is not a directory.`);
+      console.error(`❌ Error: '${logsDir}' is not a directory.`);
       process.exit(1);
     }
   } catch {
-    logError(`Directory '${logsDir}' not found.`);
+    console.error(`❌ Error: Directory '${logsDir}' not found.`);
     process.exit(1);
   }
 
@@ -203,7 +192,7 @@ async function main() {
       console.log(`[${m.file}:${m.line}] ${m.text}`);
     }
   } catch (err) {
-    logError(`Error searching logs: ${err.message}`);
+    console.error(`❌ Error searching logs: ${err.message}`);
     process.exit(1);
   }
 }

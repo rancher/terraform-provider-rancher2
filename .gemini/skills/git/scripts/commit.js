@@ -1,83 +1,30 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import nodeFs from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { simpleGit } from "simple-git";
-import {
-  isProductDirectory,
-  isProductFile,
-  isProductPrefix,
-  NON_PRODUCT_PREFIXES,
-  PRODUCT_PREFIXES,
-  VALID_PREFIXES,
-  validateEmpty,
-  validateLength,
-  validatePrefix,
-  validateProductImpact,
-} from "../../../../.github/workflows/scripts/validate-commit-message.js";
+import { pushBranch } from "./push.js";
 
-export {
-  isProductDirectory,
-  isProductFile,
-  isProductPrefix,
-  NON_PRODUCT_PREFIXES,
-  PRODUCT_PREFIXES,
-  VALID_PREFIXES,
-};
+const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PRODUCT_ROOTS = ["rancher/", "rancher2/", "internal/"];
+export const DEFAULT_PRODUCT_ROOTS = ["internal/"];
+
+const CONVENTIONAL_COMMIT_REGEX =
+  /^(refactor|feat|fix|docs|test|build|ci|chore|env|dev)(?:\([^)]+\))?(!?): .+/i;
 
 /**
- * Resolves the user's global Git configuration file path if present.
- * Respects explicit custom GIT_CONFIG_GLOBAL environments (like test isolation),
- * falling back to user's config when unset or pointing to /dev/null.
- * @param {object} [options]
- * @param {string} [options.userConfigPath] - Override path to check
- * @param {object} [options.fsModule] - File system module to use
- * @param {object} [options.env] - Environment variables object
- * @returns {string|null} Resolved config path or null if absent
+ * Resolves repository root directory using git rev-parse --show-toplevel.
+ * @param {import('simple-git').SimpleGit} [git]
+ * @returns {Promise<string>}
  */
-export function resolveGlobalGitConfig({
-  userConfigPath = path.join(os.homedir(), ".gitconfig"),
-  fsModule = nodeFs,
-  env = process.env,
-} = {}) {
-  if (env.GIT_CONFIG_GLOBAL && env.GIT_CONFIG_GLOBAL !== "/dev/null") {
-    return env.GIT_CONFIG_GLOBAL;
-  }
+export async function getRepoRoot(git = simpleGit()) {
   try {
-    if (fsModule.existsSync(userConfigPath)) {
-      return userConfigPath;
-    }
+    const top = await git.revparse(["--show-toplevel"]);
+    return top ? top.trim() : process.cwd();
   } catch {
-    // Ignore access or stat errors
+    return process.cwd();
   }
-  return null;
-}
-
-/**
- * Creates an isolated simpleGit client with scoped access to the global Git config.
- * @param {object} [options]
- * @param {string|null} [options.globalConfigPath] - Optional global config path
- * @param {string} [options.baseDir] - Repository base directory
- * @returns {import('simple-git').SimpleGit}
- */
-export function createGitClient({
-  globalConfigPath = resolveGlobalGitConfig(),
-  baseDir = process.cwd(),
-} = {}) {
-  const options = {
-    baseDir,
-    unsafe: { allowUnsafeConfigPaths: true },
-    allowEnvironment: ["GIT_CONFIG_GLOBAL"],
-  };
-  const git = simpleGit(options);
-  if (globalConfigPath) {
-    git.env("GIT_CONFIG_GLOBAL", globalConfigPath);
-  }
-  return git;
 }
 
 /**
@@ -113,16 +60,17 @@ export function fileAffectsProduct(
   filePath,
   productRoots = DEFAULT_PRODUCT_ROOTS,
 ) {
-  if (isProductFile(filePath)) {
-    return true;
-  }
-  const normalized = filePath.replace(/^[./]+/, "");
-  if (normalized.endsWith("_test.go")) {
+  if (!filePath) {
     return false;
   }
+  const normalized = filePath.replace(/^[./]+/, "");
   for (const root of productRoots) {
-    const cleanRoot = root.endsWith("/") ? root : `${root}/`;
-    if (normalized.startsWith(cleanRoot)) {
+    const cleanRoot = root.replace(/^[./]+/, "");
+    const dirRoot = cleanRoot.endsWith("/") ? cleanRoot : `${cleanRoot}/`;
+    if (
+      normalized === cleanRoot.replace(/\/+$/, "") ||
+      normalized.startsWith(dirRoot)
+    ) {
       return true;
     }
   }
@@ -140,10 +88,12 @@ export function checkSpelling(text, repoRoot = process.cwd()) {
     const child = execFile(
       "cspell",
       ["stdin", "--quiet", "--words-only"],
-      { cwd: repoRoot },
+      { cwd: repoRoot, timeout: 5000 },
       (err, stdout) => {
-        if (err && !stdout) {
-          // cspell not found or non-spelling error; skip gracefully
+        if (!err) {
+          return resolve({ valid: true });
+        }
+        if (err.code === "ENOENT") {
           return resolve({ valid: true, skipped: true });
         }
         const words = (stdout || "").trim();
@@ -155,13 +105,12 @@ export function checkSpelling(text, repoRoot = process.cwd()) {
             reason: `Commit message contains spelling errors on: ${list}`,
           });
         }
-        resolve({ valid: true });
+        resolve({
+          valid: false,
+          reason: `Spellcheck execution failed: ${err.message}`,
+        });
       },
     );
-
-    child.on("error", () => {
-      resolve({ valid: true, skipped: true });
-    });
 
     if (child.stdin) {
       child.stdin.end(text);
@@ -171,93 +120,65 @@ export function checkSpelling(text, repoRoot = process.cwd()) {
 
 /**
  * Validates a candidate commit message against conventional commit format and repository boundaries.
- * Enforces strict alignment with CI validate-commit-message rules.
  * @param {object} params
  * @param {string} params.message
- * @param {boolean} [params.affectsProduct]
- * @param {Array<string>} [params.changedFiles]
+ * @param {boolean} params.affectsProduct
  * @param {boolean} [params.isMerge]
- * @returns {{valid: boolean, reason?: string}}
- */
-/**
- * Normalizes changed files for CI validation while preserving product directory and test file boundaries.
- * @param {Array<string>} changedFiles - List of changed file paths
- * @param {Array<string>} [productRoots] - Product directory roots
- * @returns {Array<string>}
- */
-export function mapFilesForValidation(
-  changedFiles,
-  productRoots = DEFAULT_PRODUCT_ROOTS,
-) {
-  if (!Array.isArray(changedFiles)) {
-    return [];
-  }
-  return changedFiles.map((file) => {
-    if (isProductDirectory(file)) {
-      return file;
-    }
-    const normalized = file.replace(/^[./]+/, "");
-    const matchesCustomRoot = productRoots.some((root) => {
-      const cleanRoot = root.endsWith("/") ? root : `${root}/`;
-      return normalized.startsWith(cleanRoot);
-    });
-    if (matchesCustomRoot) {
-      return normalized.endsWith("_test.go")
-        ? "rancher2/custom_test.go"
-        : "rancher2/custom.go";
-    }
-    return file;
-  });
-}
-
-/**
- * Validates a candidate commit message against conventional commit format and repository boundaries.
- * Enforces strict alignment with CI validate-commit-message rules.
- * @param {object} params
- * @param {string} params.message
- * @param {boolean} [params.affectsProduct]
- * @param {Array<string>} [params.changedFiles]
- * @param {boolean} [params.isMerge]
- * @param {Array<string>} [params.productRoots]
  * @returns {{valid: boolean, reason?: string}}
  */
 export function validateCommitMessage({
   message,
   affectsProduct,
-  changedFiles,
   isMerge = false,
-  productRoots = DEFAULT_PRODUCT_ROOTS,
 }) {
   if (!message || !message.trim()) {
     return { valid: false, reason: "Missing commit message." };
   }
 
   const subject = message.split("\n")[0].trim().replace(/\r$/, "");
-  if (isMerge || /^Merge\s+/i.test(subject)) {
+  if (isMerge) {
     return { valid: true };
   }
 
-  try {
-    validateEmpty(subject);
-    validatePrefix(subject);
-    validateLength(subject);
-
-    const files =
-      changedFiles !== undefined
-        ? mapFilesForValidation(changedFiles, productRoots)
-        : affectsProduct
-          ? ["rancher2/provider.go"]
-          : ["docs/README.md"];
-
-    validateProductImpact(subject, files);
-    return { valid: true };
-  } catch (err) {
-    return { valid: false, reason: err.message };
+  if (!CONVENTIONAL_COMMIT_REGEX.test(subject)) {
+    return {
+      valid: false,
+      reason: `Commit message title does not follow Conventional Commits format: '${subject}'. Expected 'type: description' or 'type(scope): description'.`,
+    };
   }
+
+  if (subject.length > 70) {
+    return {
+      valid: false,
+      reason: `Commit subject line exceeds 70 characters (${subject.length}): '${subject}'`,
+    };
+  }
+
+  const match = subject.match(/^([a-z]+)(?:\([^)]+\))?(!?):/i);
+  const type = match[1].toLowerCase();
+  const hasBreakingIndicator =
+    match[2] === "!" || /(^|\s)BREAKING[ -]CHANGE:/m.test(message);
+
+  if (!affectsProduct) {
+    if (
+      type === "feat" ||
+      type === "refactor" ||
+      type === "fix" ||
+      hasBreakingIndicator
+    ) {
+      return {
+        valid: false,
+        reason:
+          "Non-product change (outside 'internal/') must NOT use 'feat', 'refactor', 'fix', or '!' breaking-change indicators.",
+      };
+    }
+  }
+
+  return { valid: true };
 }
 
 /**
- * Validates a single commit title against Conventional Commits and CI rules.
+ * Validates a single commit title against Conventional Commits.
  * @param {string} title - Commit title
  * @param {boolean} affectsProduct - Whether commit touches product code
  * @param {boolean} [isMerge=false] - Whether commit is a merge commit
@@ -268,43 +189,87 @@ export function validateCommitTitle(title, affectsProduct, isMerge = false) {
 }
 
 /**
- * Asynchronously validates all commit checks including spell-checking.
+ * Validates a commit message using the repository Makefile interface (`make lint-commit`),
+ * falling back to in-process conventional commit validation if make lint-commit is not defined.
  * @param {object} params
  * @param {string} params.message
- * @param {boolean} [params.affectsProduct]
- * @param {Array<string>} [params.changedFiles]
- * @param {Array<string>} [params.productRoots]
+ * @param {boolean} params.affectsProduct
  * @param {Function} [params.checkSpellingFn]
+ * @param {string} [params.repoRoot]
  * @returns {Promise<{valid: boolean, reason?: string}>}
  */
 export async function validateCommit({
   message,
   affectsProduct,
-  changedFiles,
-  productRoots = DEFAULT_PRODUCT_ROOTS,
+  isMerge = false,
   checkSpellingFn = checkSpelling,
+  repoRoot = null,
+  git = simpleGit(),
 }) {
+  const root = repoRoot || (await getRepoRoot(git));
+
   const syncResult = validateCommitMessage({
     message,
     affectsProduct,
-    changedFiles,
-    productRoots,
+    isMerge,
   });
   if (!syncResult.valid) {
     return syncResult;
   }
 
-  const subject = message.split("\n")[0].trim().replace(/\r$/, "");
-  const isMerge = /^Merge\s+/i.test(subject);
-
-  if (!isMerge && checkSpellingFn) {
-    const spellResult = await checkSpellingFn(subject);
-    if (!spellResult.valid) {
-      return { valid: false, reason: spellResult.reason };
-    }
+  if (isMerge) {
+    return { valid: true };
   }
 
-  return { valid: true };
+  const subject = message.split("\n")[0].trim();
+
+  if (checkSpellingFn !== checkSpelling) {
+    if (typeof checkSpellingFn === "function") {
+      const spellResult = await checkSpellingFn(subject, root);
+      if (!spellResult.valid && !spellResult.skipped) {
+        return spellResult;
+      }
+    }
+    return { valid: true };
+  }
+
+  // Primary contract: Delegate to Makefile interface
+  try {
+    const makeArgs = [
+      "lint-commit",
+      affectsProduct ? "AFFECTS_PRODUCT=1" : "NO_AFFECTS_PRODUCT=1",
+    ];
+    await execFileAsync("make", makeArgs, {
+      cwd: root,
+      env: { ...process.env, COMMIT_MSG: message },
+    });
+    return { valid: true };
+  } catch (err) {
+    const stderr = (err.stderr || "").toString().trim();
+    const stdout = (err.stdout || "").toString().trim();
+    const output = stderr || stdout || err.message;
+
+    // If makefile has no lint-commit target, fall back to portable in-process validation
+    if (
+      output.includes("No rule to make target 'lint-commit'") ||
+      output.includes("no target")
+    ) {
+      if (typeof checkSpellingFn === "function") {
+        const spellResult = await checkSpellingFn(subject, root);
+        if (!spellResult.valid && !spellResult.skipped) {
+          return spellResult;
+        }
+      }
+      return { valid: true };
+    }
+
+    const cleanReason = output
+      .replace(/^make:.*?\n/m, "")
+      .replace(/^node .*?\n/m, "")
+      .trim();
+
+    return { valid: false, reason: cleanReason || output };
+  }
 }
 
 /**
@@ -313,27 +278,20 @@ export async function validateCommit({
  * @param {import('simple-git').SimpleGit} [params.git]
  * @param {string} params.message
  * @param {Function} [params.checkSpellingFn]
- * @param {string|null} [params.globalConfigPath]
- * @param {Function} [params.resolveGlobalConfigFn]
+ * @param {boolean} [params.push=false]
+ * @param {object} [params.pushOptions={}]
  * @returns {Promise<object>} Commit summary
  */
 export async function createCommit({
-  git = null,
+  git = simpleGit(),
   message,
   checkSpellingFn = checkSpelling,
-  globalConfigPath = undefined,
-  resolveGlobalConfigFn = resolveGlobalGitConfig,
+  gpgSign = false,
+  push = false,
+  pushOptions = {},
+  files = undefined,
 }) {
-  const gitClient =
-    git ||
-    createGitClient({
-      globalConfigPath:
-        globalConfigPath !== undefined
-          ? globalConfigPath
-          : resolveGlobalConfigFn(),
-    });
-
-  const currentBranch = (await gitClient.branch()).current;
+  const currentBranch = (await git.branch()).current;
   if (!currentBranch || currentBranch === "HEAD") {
     throw new Error("Cannot commit on a detached HEAD.");
   }
@@ -344,12 +302,17 @@ export async function createCommit({
     );
   }
 
-  const diffSummary = await gitClient.diffSummary([
-    "--no-ext-diff",
-    "--cached",
-  ]);
+  const diffArgs = ["--no-ext-diff", "--cached"];
+  if (Array.isArray(files) && files.length > 0) {
+    diffArgs.push("--", ...files);
+  }
+  const diffSummary = await git.diffSummary(diffArgs);
   if (diffSummary.files.length === 0) {
-    const unstaged = await gitClient.diffSummary(["--no-ext-diff"]);
+    const unstagedArgs = [
+      "--no-ext-diff",
+      ...(Array.isArray(files) && files.length > 0 ? ["--", ...files] : []),
+    ];
+    const unstaged = await git.diffSummary(unstagedArgs);
     if (unstaged.files.length === 0) {
       throw new Error(
         "No changes to commit (working tree clean and staging area empty).",
@@ -361,27 +324,64 @@ export async function createCommit({
     }
   }
 
-  const changedFiles = diffSummary.files.map((f) => f.file);
-  const roots = await getProductRoots();
+  const root = await getRepoRoot(git);
+  const roots = await getProductRoots(root);
   const affectsProduct = diffSummary.files.some((f) =>
     fileAffectsProduct(f.file, roots),
   );
   const validation = await validateCommit({
     message,
     affectsProduct,
-    changedFiles,
-    productRoots: roots,
     checkSpellingFn,
+    repoRoot: root,
+    git,
   });
   if (!validation.valid) {
     throw new Error(validation.reason);
   }
 
-  const result = await gitClient.commit(message, undefined, {
-    "-s": null,
-    "-S": null,
-  });
-  return { ...result, branch: result.branch || currentBranch };
+  const commitOptions = { "-s": null };
+  if (gpgSign) {
+    commitOptions["-S"] = null;
+  }
+
+  const result = await git.commit(
+    message,
+    Array.isArray(files) && files.length > 0 ? files : undefined,
+    commitOptions,
+  );
+  const summary = { ...result, branch: result.branch || currentBranch };
+
+  if (push) {
+    const {
+      branch: pushBranchOverride,
+      remote: pushRemoteOverride,
+      ...safePushOptions
+    } = pushOptions;
+    if (pushBranchOverride && pushBranchOverride !== summary.branch) {
+      throw new Error(
+        `Cannot push branch '${pushBranchOverride}' after committing to '${summary.branch}'. Target branch must match commit branch.`,
+      );
+    }
+    if (
+      pushRemoteOverride &&
+      pushRemoteOverride.toLowerCase().trim() !== "origin"
+    ) {
+      throw new Error(
+        `Cannot push to remote '${pushRemoteOverride}'. Pushes must target your personal fork remote ('origin').`,
+      );
+    }
+
+    const pushResult = await pushBranch({
+      git,
+      remote: "origin",
+      branch: summary.branch,
+      ...safePushOptions,
+    });
+    summary.pushResult = pushResult;
+  }
+
+  return summary;
 }
 
 /**
@@ -421,15 +421,84 @@ export function parseCommitArgs(args) {
 }
 
 /**
+ * Parses commit options including -p / --push and push flags.
+ * @param {Array<string>} args
+ * @returns {{message: string, push: boolean, pushArgs: {force: boolean, setUpstream: boolean}}}
+ */
+export function parseCommitOptions(args) {
+  if (!args || args.length === 0) {
+    return {
+      message: "",
+      push: false,
+      pushArgs: { force: false, setUpstream: false },
+    };
+  }
+
+  let push = false;
+  let force = false;
+  let setUpstream = false;
+  let gpgSign = false;
+  const files = [];
+  let inFiles = false;
+  const remainingArgs = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--files") {
+      inFiles = true;
+      continue;
+    }
+    if (inFiles) {
+      if (arg.startsWith("-")) {
+        inFiles = false;
+        i--;
+        continue;
+      }
+      files.push(arg);
+      continue;
+    }
+    if (arg === "-p" || arg === "--push") {
+      push = true;
+    } else if (
+      arg === "-f" ||
+      arg === "--force" ||
+      arg === "--force-with-lease"
+    ) {
+      force = true;
+    } else if (arg === "-u" || arg === "--set-upstream") {
+      setUpstream = true;
+    } else if (arg === "-S" || arg === "--gpg-sign" || arg === "--gpg") {
+      gpgSign = true;
+    } else {
+      remainingArgs.push(arg);
+    }
+  }
+
+  const message = parseCommitArgs(remainingArgs);
+  return {
+    message,
+    gpgSign,
+    push,
+    pushArgs: { force, setUpstream },
+    files: files.length > 0 ? files : undefined,
+  };
+}
+
+/**
  * Prints help and usage information.
  */
 export function printHelp() {
-  console.log(`Usage: commit.js [-m <message>] <message>
+  console.log(`Usage: commit.js [options] [-m <message>] <message>
 
 Creates a validated conventional commit with spellcheck and SemVer branch safety.
 
 Options:
   -m, --message <text>   Specify commit message text (supports multiple flags)
+  -S, --gpg-sign         Cryptographically sign commit with GPG (-S)
+  -p, --push             Push commit to personal fork remote ('origin') immediately
+  -f, --force            When used with --push, safe force-push with '--force-with-lease'
+  -u, --set-upstream     When used with --push, set upstream tracking
+  --files <file...>      Restrict commit strictly to specified files
   -h, --help             Show this help message
 `);
 }
@@ -441,19 +510,29 @@ async function main() {
     process.exit(0);
   }
 
-  const args = process.argv.slice(2);
-  const message = parseCommitArgs(args);
+  const parsed = parseCommitOptions(rawArgs);
 
-  if (!message) {
-    console.error("Usage: commit.js [-m <message>] <message>");
+  if (!parsed.message) {
+    console.error("Usage: commit.js [options] [-m <message>] <message>");
     process.exit(1);
   }
 
   try {
-    const summary = await createCommit({ message });
+    const summary = await createCommit({
+      message: parsed.message,
+      gpgSign: parsed.gpgSign,
+      push: parsed.push,
+      pushOptions: parsed.pushArgs,
+      files: parsed.files,
+    });
     console.log(
       `✅ Commit successfully created on branch '${summary.branch}'! (${summary.commit})`,
     );
+    if (summary.pushResult) {
+      console.log(
+        `✅ Successfully pushed branch '${summary.branch}' to remote '${summary.pushResult.remote}'!`,
+      );
+    }
   } catch (err) {
     console.error(`❌ Error: ${err.message}`);
     process.exit(1);

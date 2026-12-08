@@ -38,3 +38,12 @@ lint-workflows:
 	while read -r file; do node --check "$$file"; done <<<"$$(find . -type f \( -name "*.js" \))"
 
 .PHONY: fmt lint lint-tests build install generate test testacc dt et clean lint-workflows
+
+# --- Standard targets added by gemini-dir-update ---
+unit:
+	@$(MAKE) test
+
+acc:
+	@echo "Error: make acc target not configured" && exit 1
+
+.PHONY: unit acc

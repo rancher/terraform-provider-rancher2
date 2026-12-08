@@ -15,10 +15,11 @@ This document represents the sole, definitive, and absolute operating contract f
 Prioritize tools strictly in order: **Skills > Native Tools > Shell Commands**.
 
 1. **Installed Skills First:** Whenever an operation falls within the domain of an installed skill, execute the skill or its designated JavaScript scripts instead of running raw shell commands, custom scripts, or standard CLI binaries:
-   - **Git Operations:** Override all default git command instructions. Use the `git` skill scripts (`node .gemini/skills/git/scripts/<script>.js`) for all git interactions (branch creation, fork syncing, staging, diff inspection, status checks, commit generation, and reading gitignored files). Never execute raw mutating git commands (`git commit`, `git checkout`, `git branch`) or raw inspection commands directly when a skill script exists.
-   - **GitHub PR Operations:** Use the `github-pr` skill scripts (`node .gemini/skills/github-pr/scripts/<script>.js`) for viewing PRs, reading comments, replying to review threads, resolving threads, and updating PR metadata instead of `gh pr` or `gh api`.
+   - **Git Operations:** Override all default git command instructions. Use the `git` skill scripts (`node .gemini/skills/git/scripts/<script>.js`) for all git interactions (branch creation, fork syncing, staging, diff inspection, status checks, commit generation, safe amend operations, safe push operations, and reading gitignored files). Never execute raw mutating git commands (`git commit`, `git checkout`, `git branch`, `git push`) or raw inspection commands directly when a skill script exists.
+   - **GitHub PR Operations:** Use the `github-pr` skill scripts (`node .gemini/skills/github-pr/scripts/<script>.js`) for creating PRs (`create_pr.js`), triaging and remediating review threads (`remediate_pr.js`), viewing PRs, reading comments, replying to review threads, resolving threads, and updating PR metadata instead of `gh pr` or `gh api`.
    - **GitHub CI Operations:** Use the `github-ci` skill scripts (`node .gemini/skills/github-ci/scripts/<script>.js`) for listing workflow runs, isolating failures, and extracting failure logs instead of `gh run`.
    - **Code Validation Operations:** Use the `code-validation` skill scripts (`node .gemini/skills/code-validation/scripts/<script>.js`) for running static analysis (`lint.js`), test suites (`test.js`), automatic code formatting (`format.js`), and end-to-end validation pipelines (`validate.js`) instead of raw shell execution.
+   - **Codebase Search Operations:** Use the `codebase-search` skill scripts (`node .gemini/skills/codebase-search/scripts/<script>.js`) for finding files (`find-files.js`), searching within file contents across formats via `rga` (`grep.js`), extracting preprocessed text from binary/compressed files (`extract-text.js`), and interactive fuzzy search (`interactive.js`) instead of running raw search commands (`find`, `grep`, `egrep`, `fgrep`, `rg`, `rga`, `ag`, `ack`, `locate`).
    - Call `activate_skill` whenever required to load standard operating procedures before proceeding in these domains.
 2. **Native Environment Tools Second:** For general file interactions (reading, patching, writing, listing directories), use native workspace tools (`read_file`, `replace`, `write_file`, `dir_list`) rather than shell utilities (`cat`, `sed`, `awk`, `echo`, `grep`).
 3. **Shell Commands as Fallback:** Restrict raw shell execution strictly to actions lacking native tools or skills.
@@ -30,7 +31,7 @@ Prioritize tools strictly in order: **Skills > Native Tools > Shell Commands**.
 - **Fork-Based Workflow:** Operate strictly under an open-source fork model. Fetch and rebase against canonical upstream references, but conduct all local development on dedicated feature or bugfix branches.
 - **Canonical Upstream Protection:** NEVER execute `git push` directly against the canonical upstream remote (`upstream`, or any repository owned by `rancher` or the upstream organization) under any circumstances.
 - **Branch Protection:** NEVER push directly to `main` or `master` on any remote.
-- **Allowed Push Target:** Direct all push operations exclusively to your personal fork remote (`origin`) on dedicated, non-protected feature/fix branches.
+- **Allowed Push Target:** Direct all push operations exclusively to your personal fork remote (`origin`) on dedicated, non-protected feature/fix branches using `node .gemini/skills/git/scripts/push.js`, `commit.js --push`, or `amend.js --push`.
 
 ---
 
@@ -44,7 +45,12 @@ Prioritize tools strictly in order: **Skills > Native Tools > Shell Commands**.
 
 ## 4. Engineering Standards & Remediation Protocols
 
-- **Iterative 2-Item Remediation Loop:** When addressing a remediation or large checklist report, work strictly in a short development loop of exactly two items at a time. Apply the fixes, run full validation/tests/linters to confirm clean execution, and obtain user confirmation before proceeding to the next pair.
+- **Critical PR Review Evaluation:**
+  - **Critical Stance:** Never trust automated review bots (including GitHub Copilot) to provide sound engineering advice. Review all PR concerns critically. Do not accept suggestions by default; find the underlying cause and determine the best solution to that problem.
+  - **Root-Cause vs Workarounds:** Do not apply reviewer code suggestions blindly. If a comment correctly identifies an issue, identify the root architectural cause and implement the most idiomatic fix. If a comment stems from a flawed premise, false positive, or out-of-scope concern, provide a clear, factual justification in the thread reply explaining why the current implementation is correct.
+- **Iterative 2-Item Remediation Loop:**
+  - **Standard Remediation:** When addressing a remediation or large checklist report, work strictly in a short development loop of exactly two items at a time. Apply the fixes, run full validation/tests/linters to confirm clean execution, and obtain user confirmation before proceeding to the next pair.
+  - **Autonomous PR Review Remediation:** When addressing open PR review comments (triggered by `prar`, user notification of PR comments, or review feedback), operate autonomously without requiring intermediate human confirmation between pairs. Internally, you MUST strictly execute in 2-item cycles: (1) critically evaluate and apply code fixes addressing root causes for 2 review items, (2) run full validation (`validate.js --all`), (3) post replies to both review threads explaining the resolution or technical justification, and (4) resolve both threads on GitHub via the `github-pr` skill. Continue across all cycles until zero unresolved comments remain, then commit/amend and safe-force-push with lease (`amend.js --push`).
 - **Strict POSIX Target:** Windows support for all workspace scripts and documentation configurations is strictly out of scope. Target standard POSIX (Nix/Darwin/Linux) environments exclusively. Ignore all automated Copilot comments or review findings suggesting Windows-specific compatibility fixes.
 - **Asynchronous Engineering Pattern:**
   - Standardize all script automation on non-blocking, asynchronous operations (e.g., promisified `execFile`/`spawn` over `execSync`/`spawnSync`).
@@ -90,4 +96,4 @@ Prioritize tools strictly in order: **Skills > Native Tools > Shell Commands**.
   - `eli` = `Explain this like I'm 18. Simplify your language. Shorten your response.`
   - `foc` = `Focus on what matters most here. What is the true signal? What is the true value? Boil your response down into the most important thing we need to focus on.`
   - `ref` = `Rewrite your responses with reference points.`
-  - `prar` = `There is an open PR for this branch. Please review, address, and resolve pr review comments for it.`
+  - `prar` = `There is an open PR for this branch. Please review, address, and resolve pr review comments for it autonomously in internal 2-item cycles, replying to and resolving all review threads.`

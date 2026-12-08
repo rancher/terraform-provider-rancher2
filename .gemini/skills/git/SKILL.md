@@ -1,15 +1,15 @@
 ---
 name: git
-description: Execute safe Git operations and workflows including branch creation with fork sync, compliant commits, reading gitignored files, status checks, diff reviews, and history. Use whenever agents need to interact with git or inspect repository changes.
+description: Execute safe Git operations and workflows including branch creation with fork sync, compliant commits, safe amend with signature and signoff, safe push operations, reading gitignored files, status checks, diff reviews, and history. Use whenever agents need to interact with git or inspect repository changes.
 ---
 
 # Git Management and Safe Operations
 
 ## Overview
 
-The `git` skill provides a safe, curated, and standardized set of Git utilities for agents written in JavaScript using `simple-git`. It protects against accidental state corruption, prevents commits directly to `main`/`master`, ensures commit messages comply with Conventional Commits and product boundaries, allows reading gitignored files (unless excluded by `.aiexclude`), and prevents unintended staging.
+The `git` skill provides a safe, curated, and standardized set of Git utilities for agents written in JavaScript using `simple-git`. It protects against accidental state corruption, prevents commits directly to `main`/`master`, ensures commit messages comply with Conventional Commits and product boundaries, allows amending commits with developer signatures and signoff, allows reading gitignored files (unless excluded by `.aiexclude`), and prevents unintended staging. It also enforces remote safety guardrails (only pushing to personal non-rancher fork remotes like `origin` and strictly blocking pushes to `main`/`master` or `rancher/*` repositories).
 
-**Rule:** You should always prefer using the scripts in this skill over running raw, direct `git` commands (such as `git diff`, `git status`, `git commit`, `git checkout`, etc.) to interact with repository state.
+**Rule:** You should always prefer using the scripts in this skill over running raw, direct `git` commands (such as `git diff`, `git status`, `git commit`, `git commit --amend`, `git checkout`, `git push`, etc.) to interact with repository state.
 
 ## Universal Options & Script Discovery
 
@@ -33,6 +33,10 @@ The `git` skill provides a safe, curated, and standardized set of Git utilities 
 - **Inspect Staged Files in Index**: Inspect what files are currently staged, their stage slot (0 for normal, 1-3 for merge conflicts), and their cached diff status (`A`, `M`, `D`, etc.), or retrieve just file names with `--name-only`:
   ```bash
   node ./scripts/get_staged_files.js [--name-only]
+  ```
+- **Inspect Files in a Commit**: List all file paths changed, added, or deleted in a specific commit, ref, or HEAD (with seamless root-commit support):
+  ```bash
+  node ./scripts/get_commit_files.js [commit_or_ref] [--json]
   ```
 
 ### 2. Review Detailed Diffs
@@ -107,7 +111,71 @@ To create a commit that blocks commits to `main`/`master`, validates against Con
 node ./scripts/commit.js -m "fix: your commit message"
 ```
 
-### 7. View Commit Log and File History
+To create a validated commit and push it to your personal fork remote (`origin`) in a single step:
+
+```bash
+node ./scripts/commit.js -m "fix: your commit message" --push
+```
+
+### 7. Amend Commit Safely
+
+To safely amend the latest commit with your developer signature (`-s`), validate commit message compliance, or fix the commit message:
+
+```bash
+node ./scripts/amend.js [-m "fix: your updated commit message"]
+```
+
+To reset commit author identity to match your current git user config:
+
+```bash
+node ./scripts/amend.js --reset-author
+```
+
+To amend and safely force-push to your personal fork remote (`origin`) with `--force-with-lease`:
+
+```bash
+node ./scripts/amend.js [-m "fix: your message"] --push
+```
+
+To perform a dry-run check of the amend and push guardrails without modifying repository state:
+
+```bash
+node ./scripts/amend.js --dry-run
+```
+
+### 8. Push Branch Safely
+
+To safely push local commits on the current branch to your personal fork remote (`origin`) with ancestry and branch guardrails:
+
+```bash
+node ./scripts/push.js
+```
+
+To push a specific branch or target remote:
+
+```bash
+node ./scripts/push.js [-r <remote>] [-b <branch>]
+```
+
+To safe force-push using `--force-with-lease`:
+
+```bash
+node ./scripts/push.js -f
+```
+
+To set upstream tracking on push:
+
+```bash
+node ./scripts/push.js -u
+```
+
+To perform a dry-run check without updating the remote:
+
+```bash
+node ./scripts/push.js --dry-run
+```
+
+### 9. View Commit Log and File History
 
 - **View Recent Commits**: View a concise, color-stripped oneline commit history on the current branch or scoped to a specific file or branch:
   ```bash
