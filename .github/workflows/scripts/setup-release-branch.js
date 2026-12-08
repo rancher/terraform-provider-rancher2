@@ -405,12 +405,16 @@ export async function runSetupReleaseBranch({
   }
 
   // Ensure origin/main and tags are fetched
-  await git([
-    "fetch",
-    "origin",
-    "+refs/heads/main:refs/remotes/origin/main",
-    "--tags",
-  ]);
+  if (proc?.env?.GITHUB_ACTIONS === "true") {
+    await git([
+      "fetch",
+      "origin",
+      "+refs/heads/main:refs/remotes/origin/main",
+      "--tags",
+    ]);
+  } else {
+    core?.info?.(`[Local Mode] Skipping initial git fetch origin/main --tags to protect local worktree.`);
+  }
 
   // Check if target release branch already exists on remote origin
   const lsRemoteResult = await git([
@@ -466,12 +470,21 @@ export async function runSetupReleaseBranch({
   }
 
   // Fetch the release branch from origin with explicit refspec to ensure local remote-tracking branch is updated
-  if (branchExistsOnOrigin || proc?.env?.GITHUB_ACTIONS === "true") {
+  if (branchExistsOnOrigin && proc?.env?.GITHUB_ACTIONS === "true") {
     await git([
       "fetch",
       "origin",
       `+refs/heads/${parsed.branch}:refs/remotes/origin/${parsed.branch}`,
     ]);
+  } else if (!branchExistsOnOrigin && proc?.env?.GITHUB_ACTIONS === "true") {
+    // If the branch was just created via `git push origin origin/main:refs/heads/<branch>`, we still need to fetch it locally for the chore checkout
+    await git([
+      "fetch",
+      "origin",
+      `+refs/heads/${parsed.branch}:refs/remotes/origin/${parsed.branch}`,
+    ]);
+  } else {
+    core?.info?.(`[Local Mode] Skipping target branch fetch to protect local worktree.`);
   }
 
   // Checkout setup chore branch based on origin/<branch>
@@ -525,7 +538,10 @@ export async function runSetupReleaseBranch({
   if (!updatedManifest) {
     updatedManifest = buildReleasePleaseManifest(parsed.manifestVersion);
   }
-  await fs.writeFile(manifestPath, updatedManifest, "utf8");
+  
+  if (proc?.env?.GITHUB_ACTIONS === "true") {
+    await fs.writeFile(manifestPath, updatedManifest, "utf8");
+  }
 
   // 2. Configure release-please-config.json
   const configPath = path.join(rootDir, "release-please-config.json");
@@ -600,24 +616,31 @@ export async function runSetupReleaseBranch({
     targetReleaseAs,
     targetLastReleaseSha,
   );
-  await fs.writeFile(configPath, updatedConfig, "utf8");
+  if (proc?.env?.GITHUB_ACTIONS === "true") {
+    await fs.writeFile(configPath, updatedConfig, "utf8");
+  }
 
   // 3. Configure workflows and caller stubs
   const workflowsDir = path.join(rootDir, ".github", "workflows");
-  await fs.mkdir(workflowsDir, { recursive: true });
-  await cleanupNonStubWorkflows(workflowsDir);
+  
+  if (proc?.env?.GITHUB_ACTIONS === "true") {
+    await fs.mkdir(workflowsDir, { recursive: true });
+    await cleanupNonStubWorkflows(workflowsDir);
 
-  const stubs = buildWorkflowStubs(repoSlug);
-  for (const [relPath, content] of Object.entries(stubs)) {
-    const fullPath = path.join(rootDir, relPath);
-    await fs.mkdir(path.dirname(fullPath), { recursive: true });
-    await fs.writeFile(fullPath, content, "utf8");
+    const stubs = buildWorkflowStubs(repoSlug);
+    for (const [relPath, content] of Object.entries(stubs)) {
+      const fullPath = path.join(rootDir, relPath);
+      await fs.mkdir(path.dirname(fullPath), { recursive: true });
+      await fs.writeFile(fullPath, content, "utf8");
+    }
   }
 
   // 4. Configure rancher2/release.md
   const releaseMdPath = path.join(rootDir, "rancher2", "release.md");
-  await fs.mkdir(path.dirname(releaseMdPath), { recursive: true });
-  await fs.writeFile(releaseMdPath, `${parsed.branch}\n`, "utf8");
+  if (proc?.env?.GITHUB_ACTIONS === "true") {
+    await fs.mkdir(path.dirname(releaseMdPath), { recursive: true });
+    await fs.writeFile(releaseMdPath, `${parsed.branch}\n`, "utf8");
+  }
 
   // 5. Git add and commit
   let hasChanges = false;

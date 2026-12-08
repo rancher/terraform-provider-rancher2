@@ -44,6 +44,6 @@ unit:
 	@$(MAKE) test
 
 acc:
-	@echo "Error: make acc target not configured" && exit 1
+	@$(MAKE) testacc
 
 .PHONY: unit acc
