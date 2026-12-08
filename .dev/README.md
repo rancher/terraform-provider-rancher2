@@ -13,7 +13,7 @@ The `.dev` directory groups all environment configuration files into a single po
 | `flake.nix`        | Declarative Nix flake partitioned into `ci` and `default` development shells.                                                 |
 | `flake.lock`       | Cryptographically pinned dependency graph for all Nix packages.                                                               |
 | `aliases.sh`       | Standard development workflow aliases (`gs`, `gd`, `tf`, `k`, `sc`).                                                          |
-| `functions.sh`     | Shell utilities, dynamic prompt coloring, terminal sizing, and conventional commit helpers (`git_message`).                   |
+| `functions.sh`     | Shell utilities, dynamic prompt coloring, terminal sizing, conventional commit helpers (`git_message`), and `shell_check`.    |
 | `variables.sh`     | Core environment variables (`TF_IN_AUTOMATION=1`, dynamic `PS1`, `GEMINI_SYSTEM_MD`).                                         |
 | `rc.sh`            | Unified shell initialization script that sources variables, functions, aliases, and optional non-blocking personal overrides. |
 | `container-run.sh` | Launches the containerized environment matching CI (`ghcr.io/rancher/ci-image/nix:20260603-18`).                              |

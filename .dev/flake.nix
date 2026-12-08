@@ -23,11 +23,8 @@
             "url" = "https://github.com/genevieve/leftovers/releases/download/${leftovers-version.selected}/leftovers-${leftovers-version.selected}-linux-amd64";
             "sha" = "sha256-D2OPjLlV5xR3f+dVHu0ld6bQajD5Rv9GLCMCk9hXlu8=";
           };
-          # linux container running on darwin, actual arm linux isn't in the artifacts
-          "aarch64-linux" = {
-            "url" = "https://github.com/genevieve/leftovers/releases/download/${leftovers-version.selected}/leftovers-${leftovers-version.selected}-darwin-arm64";
-            "sha" = "sha256-Tw7G538RYZrwIauN7kI68u6aKS4d/0Efh+dirL/kzoM=";
-          };
+          # No aarch64-linux entry: upstream publishes no linux-arm64 artifact, and the
+          # darwin-arm64 binary cannot execute on Linux. leftovers is omitted on that system.
         };
         leftovers = pkgs.stdenv.mkDerivation {
           name = "leftovers-${leftovers-version.selected}";
@@ -125,8 +122,7 @@
         github-copilot-cli = unfreePkgs.github-copilot-cli;
         antigravity-cli = unfreePkgs.antigravity-cli;
 
-        ciPackages = [
-          leftovers
+        ciPackages = pkgs.lib.optional (leftovers-prep ? ${system}) leftovers ++ [
           terraform
           github-copilot-cli
         ] ++ (with pkgs; [

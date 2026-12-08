@@ -48,6 +48,25 @@ parse_git_dirty() {
   if [[ "$status" == *"Your branch is ahead of"* ]]; then printf "*"; fi # ahead of
 }
 
+# run shellcheck over every tracked shell script in the repository (used by the `sc` alias)
+shell_check() {
+  local workspace
+  workspace="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+    echo "Error: not inside a git repository." >&2
+    return 1
+  }
+  local failed=0
+  local file
+  while IFS= read -r file; do
+    [[ -f "$workspace/$file" ]] || continue
+    if [[ "$file" == *.sh ]] || head -n 1 "$workspace/$file" | grep -Eq '^#!.*[/ ](ba|da|k)?sh([[:space:]]|$)'; then
+      echo "checking $file..."
+      (cd "$workspace" && shellcheck -x "$file") || failed=1
+    fi
+  done < <(git -C "$workspace" ls-files)
+  return "$failed"
+}
+
 # ps1 color functions
 # add colors like this `red`\$`ce` generates red '$' prompt
 ps1_color_open() {
