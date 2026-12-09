@@ -18,7 +18,7 @@ var (
 	rancher2ClusterRKEK8SVersions       []string
 )
 
-// CLIConfig used to store data from file.
+// CLIConfig stores configuration data loaded from file.
 type CLIConfig struct {
 	AdminPass string `json:"adminpass"`
 	AccessKey string `json:"accessKey"`
@@ -31,7 +31,7 @@ type CLIConfig struct {
 	Path      string `json:"path,omitempty"`
 }
 
-// Provider returns a terraform.ResourceProvider implementation for Rancher v2.
+// Provider returns a terraform.ResourceProvider implementation for the Rancher v2 API.
 func Provider() terraform.ResourceProvider {
 	return &schema.Provider{
 		Schema: map[string]*schema.Schema{

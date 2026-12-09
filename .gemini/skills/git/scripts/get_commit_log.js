@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { simpleGit } from "simple-git";
+import { isMainModule } from "./is-main-module.js";
 /**
  * Gets concise commit log for current branch or specific file/branch.
  * @param {object} [params]
@@ -147,9 +148,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

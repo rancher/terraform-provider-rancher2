@@ -6,9 +6,12 @@ import defaultHandler, {
   runE2EStatus,
   runFilterPr,
   shouldRunE2E,
+  runFindCompletedE2eRuns,
+  runExecuteCleanup,
+  resolveCleanupIdentifiers,
 } from "./e2e.js";
 
-test("shouldRunE2E - qualifies automated backport PR from github-actions[bot]", () => {
+test("shouldRunE2E - rejects automated backport PR from github-actions[bot]", () => {
   const pr = {
     number: 101,
     base: {
@@ -26,10 +29,10 @@ test("shouldRunE2E - qualifies automated backport PR from github-actions[bot]", 
   };
 
   const result = shouldRunE2E(pr);
-  assert.strictEqual(result, true);
+  assert.strictEqual(result, false);
 });
 
-test("shouldRunE2E - qualifies automated backport PR from custom bot user", () => {
+test("shouldRunE2E - rejects automated backport PR from custom bot user", () => {
   const pr = {
     number: 102,
     base: {
@@ -47,7 +50,7 @@ test("shouldRunE2E - qualifies automated backport PR from custom bot user", () =
   };
 
   const result = shouldRunE2E(pr);
-  assert.strictEqual(result, true);
+  assert.strictEqual(result, false);
 });
 
 test("shouldRunE2E - qualifies automated backport PR from eio-github-actions-power-enhancer[bot]", () => {
@@ -104,7 +107,28 @@ test("shouldRunE2E - qualifies automated release-please PR from bot", () => {
       repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
     },
     user: {
-      login: "github-actions[bot]",
+      login: "eio-github-actions-power-enhancer[bot]",
+      type: "Bot",
+    },
+  };
+
+  const result = shouldRunE2E(pr);
+  assert.strictEqual(result, true);
+});
+
+test("shouldRunE2E - qualifies automated release-please PR from app bot", () => {
+  const pr = {
+    number: 202,
+    base: {
+      ref: "release/v3",
+      repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
+    },
+    head: {
+      ref: "release-please--branches--release--v3",
+      repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
+    },
+    user: {
+      login: "app/eio-github-actions-power-enhancer",
       type: "Bot",
     },
   };
@@ -280,7 +304,7 @@ test("runFilterPr - sets step output should_run to true for qualifying PR", asyn
           sha: "1234567890abcdef",
         },
         user: {
-          login: "github-actions[bot]",
+          login: "eio-github-actions-power-enhancer[bot]",
           type: "Bot",
         },
       },
@@ -365,7 +389,7 @@ test("runFilterPr - fetches PR dynamically via API when payload is missing", asy
                 sha: "abcdef1234567890",
               },
               user: {
-                login: "github-actions[bot]",
+                login: "eio-github-actions-power-enhancer[bot]",
                 type: "Bot",
               },
             },
@@ -551,7 +575,7 @@ test("defaultHandler - routes filter-pr and e2e-status modes", async () => {
           repo: { full_name: "rancher/repo", fork: false },
           sha: "mockheadsha123",
         },
-        user: { login: "github-actions[bot]", type: "Bot" },
+        user: { login: "eio-github-actions-power-enhancer[bot]", type: "Bot" },
       },
     },
   };
@@ -600,7 +624,7 @@ test("shouldRunE2E - qualifies release-please PR when branch uses slash notation
       repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
     },
     user: {
-      login: "github-actions[bot]",
+      login: "eio-github-actions-power-enhancer[bot]",
       type: "Bot",
     },
   };
@@ -621,7 +645,7 @@ test("shouldRunE2E - normalizes refs/heads/ prefix on head and base refs", () =>
       repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
     },
     user: {
-      login: "github-actions[bot]",
+      login: "eio-github-actions-power-enhancer[bot]",
       type: "Bot",
     },
   };
@@ -642,7 +666,7 @@ test("shouldRunE2E - qualifies bot account ending in [bot] even if user.type is 
       repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
     },
     user: {
-      login: "rancher-merge-bot[bot]",
+      login: "eio-github-actions-power-enhancer[bot]",
       type: "User",
     },
   };
@@ -691,7 +715,7 @@ test("shouldRunE2E - case-insensitively recognizes matching repository names", (
       repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
     },
     user: {
-      login: "github-actions[bot]",
+      login: "eio-github-actions-power-enhancer[bot]",
       type: "Bot",
     },
   };
@@ -947,7 +971,7 @@ test("shouldRunE2E - qualifies automated backport PR with short branch format (b
       repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
     },
     user: {
-      login: "github-actions[bot]",
+      login: "eio-github-actions-power-enhancer[bot]",
       type: "Bot",
     },
   };
@@ -968,7 +992,7 @@ test("shouldRunE2E - qualifies bot account with mixed-case login", () => {
       repo: { full_name: "rancher/terraform-provider-rancher2", fork: false },
     },
     user: {
-      login: "GitHub-Actions[bot]",
+      login: "EIO-GitHub-Actions-Power-Enhancer[bot]",
       type: "User",
     },
   };
@@ -1059,6 +1083,51 @@ test("runE2EStatus - posts commit status to API when SHA is provided", async () 
   assert.strictEqual(commitStatusArgs.sha, "1234567890abcdef");
   assert.strictEqual(commitStatusArgs.state, "success");
   assert.strictEqual(commitStatusArgs.context, "E2E Tests / executor");
+});
+
+test("runE2EStatus - skips commit status API call when SKIP_COMMIT_STATUS is true", async () => {
+  let commitStatusCalled = false;
+
+  const mockCore = {
+    info: () => {},
+    setFailed: () => {},
+  };
+
+  const mockGithub = {
+    rest: {
+      repos: {
+        createCommitStatus: async () => {
+          commitStatusCalled = true;
+        },
+      },
+    },
+  };
+
+  const mockContext = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    runId: 9999,
+  };
+
+  const mockProcess = {
+    env: {
+      FILTER_RESULT: "success",
+      SHOULD_RUN: "true",
+      TEST_RESULT: "success",
+      CLEANUP_RESULT: "success",
+      SHA: "1234567890abcdef",
+      SKIP_COMMIT_STATUS: "true",
+    },
+  };
+
+  const result = await runE2EStatus({
+    github: mockGithub,
+    context: mockContext,
+    core: mockCore,
+    process: mockProcess,
+  });
+
+  assert.strictEqual(result, true);
+  assert.strictEqual(commitStatusCalled, false);
 });
 
 test("defaultHandler - forwards github and context to runE2EStatus and creates status check", async () => {
@@ -1247,7 +1316,7 @@ test("runFilterPr - does not mark run as superseded when PR_HEAD_SHA matches pr.
           sha: "matchingheadsha888",
         },
         user: {
-          login: "github-actions[bot]",
+          login: "eio-github-actions-power-enhancer[bot]",
           type: "Bot",
         },
       },
@@ -2148,4 +2217,422 @@ test("runE2EStatus - uses process.env.GITHUB_RUN_ID when context.runId is missin
     createdStatus.target_url,
     "https://github.com/rancher/terraform-provider-rancher2/actions/runs/778899",
   );
+});
+
+test("runFilterPr - safely skips E2E tests for merge_group event and sets should_run to false", async () => {
+  const outputs = {};
+  let loggedInfo = "";
+  const mockCore = {
+    info: (msg) => {
+      loggedInfo += msg + "\n";
+    },
+    warning: () => {},
+    setOutput: (key, val) => {
+      outputs[key] = val;
+    },
+    setFailed: () => {},
+  };
+
+  const mockContext = {
+    eventName: "merge_group",
+    sha: "mergegroupsha999",
+    payload: {
+      merge_group: {
+        head_sha: "mergegroupsha999",
+      },
+    },
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+  };
+
+  const result = await runFilterPr({
+    github: {},
+    context: mockContext,
+    core: mockCore,
+    process: { env: {} },
+  });
+
+  assert.strictEqual(result, true);
+  assert.strictEqual(outputs["should_run"], "false");
+  assert.strictEqual(outputs["sha"], "mergegroupsha999");
+  assert.strictEqual(outputs["is_fork"], "false");
+  assert.match(loggedInfo, /Triggered by merge_group event/);
+});
+
+test("runFindCompletedE2eRuns - returns explicit run_id when EXPLICIT_RUN_ID is provided", async () => {
+  const outputs = {};
+  const mockCore = {
+    info: () => {},
+    setOutput: (k, v) => {
+      outputs[k] = v;
+    },
+  };
+
+  const result = await runFindCompletedE2eRuns({
+    github: {},
+    context: {},
+    core: mockCore,
+    process: { env: { EXPLICIT_RUN_ID: "12345" } },
+  });
+
+  assert.deepStrictEqual(result, { runIds: [12345], count: 1 });
+  assert.strictEqual(outputs.run_ids, JSON.stringify([12345]));
+  assert.strictEqual(outputs.count, "1");
+});
+
+test("runFindCompletedE2eRuns - throws when EXPLICIT_RUN_ID is not a positive integer", async () => {
+  await assert.rejects(
+    async () => {
+      await runFindCompletedE2eRuns({
+        github: {},
+        context: {},
+        core: { info: () => {}, setOutput: () => {} },
+        process: { env: { EXPLICIT_RUN_ID: "123abc" } },
+      });
+    },
+    {
+      message:
+        /Invalid explicit E2E run ID "123abc". Must be a positive integer./,
+    },
+  );
+
+  await assert.rejects(
+    async () => {
+      await runFindCompletedE2eRuns({
+        github: {},
+        context: {},
+        core: { info: () => {}, setOutput: () => {} },
+        process: { env: { EXPLICIT_RUN_ID: "0" } },
+      });
+    },
+    {
+      message: /Invalid explicit E2E run ID "0". Must be a positive integer./,
+    },
+  );
+});
+
+test("runFindCompletedE2eRuns - throws error when SINCE timestamp format is invalid", async () => {
+  await assert.rejects(
+    async () => {
+      await runFindCompletedE2eRuns({
+        github: {},
+        context: {},
+        core: { info: () => {}, warning: () => {}, setOutput: () => {} },
+        process: { env: { SINCE: "invalid-iso-date" } },
+      });
+    },
+    {
+      message:
+        /Invalid 'since' timestamp format: "invalid-iso-date"\. Expected a valid ISO 8601 date string\./,
+    },
+  );
+});
+
+test("runFindCompletedE2eRuns - finds completed e2e runs since previous cleanup run", async () => {
+  const outputs = {};
+  const mockCore = {
+    info: () => {},
+    warning: () => {},
+    setOutput: (k, v) => {
+      outputs[k] = v;
+    },
+  };
+
+  const mockGithub = {
+    rest: {
+      actions: {
+        listWorkflowRuns: async ({ workflow_id }) => {
+          if (workflow_id === "cleanup-e2e.yml") {
+            return {
+              data: {
+                workflow_runs: [
+                  {
+                    id: 900,
+                    conclusion: "success",
+                    created_at: "2026-11-17T12:00:00Z",
+                  },
+                ],
+              },
+            };
+          }
+          if (workflow_id === "e2e.yml") {
+            return {
+              data: {
+                workflow_runs: [
+                  {
+                    id: 101,
+                    status: "completed",
+                    conclusion: "failure",
+                    updated_at: "2026-11-17T14:00:00Z",
+                  },
+                  {
+                    id: 102,
+                    status: "completed",
+                    conclusion: "cancelled",
+                    updated_at: "2026-11-17T13:00:00Z",
+                  },
+                  {
+                    id: 103,
+                    status: "completed",
+                    conclusion: "success",
+                    updated_at: "2026-11-17T10:00:00Z",
+                  },
+                  {
+                    id: 104,
+                    status: "in_progress",
+                    conclusion: null,
+                    updated_at: "2026-11-17T15:00:00Z",
+                  },
+                ],
+              },
+            };
+          }
+          return { data: { workflow_runs: [] } };
+        },
+      },
+    },
+  };
+
+  const result = await runFindCompletedE2eRuns({
+    github: mockGithub,
+    context: { runId: 999 },
+    core: mockCore,
+    process: { env: {} },
+  });
+
+  assert.deepStrictEqual(result.runIds, [101, 102]);
+  assert.strictEqual(result.count, 2);
+  assert.strictEqual(outputs.run_ids, JSON.stringify([101, 102]));
+  assert.strictEqual(outputs.count, "2");
+});
+
+test("runFindCompletedE2eRuns - defaults to 24h window when no previous cleanup run exists", async () => {
+  const outputs = {};
+  const mockCore = {
+    info: () => {},
+    warning: () => {},
+    setOutput: (k, v) => {
+      outputs[k] = v;
+    },
+  };
+
+  const now = new Date();
+  const twoHoursAgo = new Date(
+    now.getTime() - 2 * 60 * 60 * 1000,
+  ).toISOString();
+  const twoDaysAgo = new Date(
+    now.getTime() - 48 * 60 * 60 * 1000,
+  ).toISOString();
+
+  const mockGithub = {
+    rest: {
+      actions: {
+        listWorkflowRuns: async ({ workflow_id }) => {
+          if (workflow_id === "cleanup-e2e.yml") {
+            return { data: { workflow_runs: [] } };
+          }
+          if (workflow_id === "e2e.yml") {
+            return {
+              data: {
+                workflow_runs: [
+                  { id: 201, status: "completed", updated_at: twoHoursAgo },
+                  { id: 202, status: "completed", updated_at: twoDaysAgo },
+                ],
+              },
+            };
+          }
+          return { data: { workflow_runs: [] } };
+        },
+      },
+    },
+  };
+
+  const result = await runFindCompletedE2eRuns({
+    github: mockGithub,
+    context: {},
+    core: mockCore,
+    process: { env: {} },
+  });
+
+  assert.deepStrictEqual(result.runIds, [201]);
+  assert.strictEqual(result.count, 1);
+});
+
+test("resolveCleanupIdentifiers - expands bare run ID to include all matrix test suffixes", () => {
+  const ids = resolveCleanupIdentifiers("12345");
+  assert.deepStrictEqual(ids, [
+    "12345",
+    "12345-TestOneBasic",
+    "12345-TestThreeBasic",
+    "12345-TestProductionBasic",
+  ]);
+});
+
+test("resolveCleanupIdentifiers - preserves identifier that already has test suffix", () => {
+  const ids = resolveCleanupIdentifiers("12345-TestOneBasic");
+  assert.deepStrictEqual(ids, ["12345-TestOneBasic"]);
+});
+
+test("resolveCleanupIdentifiers - respects custom tests passed via JSON string", () => {
+  const ids = resolveCleanupIdentifiers(
+    "12345",
+    '["TestCustomA", "TestCustomB"]',
+  );
+  assert.deepStrictEqual(ids, [
+    "12345",
+    "12345-TestCustomA",
+    "12345-TestCustomB",
+  ]);
+});
+
+test("runFindCompletedE2eRuns - paginates through all e2e runs using paginate", async () => {
+  const outputs = {};
+  const mockCore = {
+    info: () => {},
+    warning: () => {},
+    setOutput: (k, v) => {
+      outputs[k] = v;
+    },
+  };
+
+  const mockGithub = {
+    paginate: async (method) => {
+      if (method === mockGithub.rest.actions.listWorkflowRuns) {
+        return [
+          {
+            id: 301,
+            status: "completed",
+            updated_at: "2026-11-17T15:00:00Z",
+          },
+          {
+            id: 302,
+            status: "completed",
+            updated_at: "2026-11-17T14:30:00Z",
+          },
+        ];
+      }
+      return [];
+    },
+    rest: {
+      actions: {
+        listWorkflowRuns: async () => ({
+          data: {
+            workflow_runs: [
+              {
+                id: 888,
+                conclusion: "success",
+                created_at: "2026-11-17T14:00:00Z",
+              },
+            ],
+          },
+        }),
+      },
+    },
+  };
+
+  const result = await runFindCompletedE2eRuns({
+    github: mockGithub,
+    context: { runId: 999 },
+    core: mockCore,
+    process: { env: {} },
+  });
+
+  assert.deepStrictEqual(result.runIds, [301, 302]);
+  assert.strictEqual(outputs.count, "2");
+});
+
+test("runExecuteCleanup - throws when IDENTIFIER is missing or malformed", async () => {
+  await assert.rejects(
+    async () => {
+      await runExecuteCleanup({
+        core: {},
+        process: { env: {} },
+      });
+    },
+    { message: /Invalid or missing cleanup identifier/ },
+  );
+
+  await assert.rejects(
+    async () => {
+      await runExecuteCleanup({
+        core: {},
+        process: { env: { IDENTIFIER: 'run-123; rm -rf /; echo "evil"' } },
+      });
+    },
+    { message: /Invalid or missing cleanup identifier/ },
+  );
+});
+
+test("runExecuteCleanup - executes nix-run.sh with cleanup.sh for all target identifiers", async () => {
+  const commandsRun = [];
+  const mockRunCommand = async (file, args, opts) => {
+    commandsRun.push({ file, args, opts });
+    return { stdout: "Cleanup completed.\n", stderr: "" };
+  };
+
+  const mockCore = {
+    info: () => {},
+  };
+
+  const result = await runExecuteCleanup({
+    core: mockCore,
+    process: { env: { IDENTIFIER: "run-98765" } },
+    runCommand: mockRunCommand,
+  });
+
+  assert.deepStrictEqual(result, {
+    identifier: "run-98765",
+    targetIdentifiers: [
+      "run-98765",
+      "run-98765-TestOneBasic",
+      "run-98765-TestThreeBasic",
+      "run-98765-TestProductionBasic",
+    ],
+    success: true,
+  });
+  assert.strictEqual(commandsRun.length, 4);
+  assert.deepStrictEqual(commandsRun[0].args, ["./cleanup.sh", "run-98765"]);
+  assert.deepStrictEqual(commandsRun[1].args, [
+    "./cleanup.sh",
+    "run-98765-TestOneBasic",
+  ]);
+  assert.deepStrictEqual(commandsRun[2].args, [
+    "./cleanup.sh",
+    "run-98765-TestThreeBasic",
+  ]);
+  assert.deepStrictEqual(commandsRun[3].args, [
+    "./cleanup.sh",
+    "run-98765-TestProductionBasic",
+  ]);
+  assert.strictEqual(commandsRun[0].opts.env.AWS_MAX_ATTEMPTS, "100");
+  assert.strictEqual(commandsRun[0].opts.env.AWS_RETRY_MODE, "adaptive");
+});
+
+test("defaultHandler - routes find-completed-e2e-runs and execute-cleanup modes", async () => {
+  const mockCore = {
+    info: () => {},
+    setOutput: () => {},
+  };
+
+  const resultFind = await defaultHandler({
+    github: {},
+    context: {},
+    core: mockCore,
+    process: {
+      env: {
+        SCRIPT_MODE: "find-completed-e2e-runs",
+        EXPLICIT_RUN_ID: "555",
+      },
+    },
+  });
+  assert.deepStrictEqual(resultFind.runIds, [555]);
+
+  const mockRunCommand = async () => ({ stdout: "", stderr: "" });
+  const resultCleanup = await defaultHandler({
+    core: mockCore,
+    process: {
+      env: { SCRIPT_MODE: "execute-cleanup", IDENTIFIER: "555" },
+    },
+    runCommand: mockRunCommand,
+  });
+  assert.strictEqual(resultCleanup.success, true);
 });

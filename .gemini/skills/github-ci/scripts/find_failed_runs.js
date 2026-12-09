@@ -1,5 +1,13 @@
 #!/usr/bin/env node
 import { getCurrentBranch, getOctokit, getRepoDetails } from "./auth.js";
+import {
+  RUN_LIFECYCLE_STATUSES,
+  isMainModule,
+  requireEqualsValue,
+  requireOptionValue,
+  requirePositiveInt,
+  requireRunStatus,
+} from "./utils.js";
 
 /**
  * Finds failed workflow runs.
@@ -9,18 +17,9 @@ import { getCurrentBranch, getOctokit, getRepoDetails } from "./auth.js";
  * @param {string} params.repo
  * @param {string} [params.branch]
  * @param {number} [params.limit=10]
- * @param {string} [params.status]
+ * @param {string} [params.status] - A lifecycle status or conclusion; unknown values throw
  * @returns {Promise<Array>} Failed runs
  */
-const LIFECYCLE_STATUSES = new Set([
-  "completed",
-  "in_progress",
-  "queued",
-  "requested",
-  "waiting",
-  "pending",
-]);
-
 export async function findFailedRuns({
   octokit,
   owner,
@@ -29,12 +28,15 @@ export async function findFailedRuns({
   limit = 10,
   status,
 }) {
+  if (status) {
+    requireRunStatus(status);
+  }
   const failedRuns = [];
   const perPage = Math.min(Math.max(limit, 30), 100);
   let page = 1;
 
   const apiStatus =
-    status && LIFECYCLE_STATUSES.has(status) ? status : "completed";
+    status && RUN_LIFECYCLE_STATUSES.has(status) ? status : "completed";
 
   while (failedRuns.length < limit && page <= 15) {
     const req = {
@@ -90,41 +92,48 @@ export async function findFailedRuns({
  * - [branch] (e.g. 'main', 'all', 'current')
  * - [branch, limit]
  * - [branch, -n, limit]
+ * Limits must be positive integers, options require a value, the status must be
+ * a known lifecycle status or conclusion, and unknown flags or extra positional
+ * arguments are rejected.
  * @param {Array<string>} [args]
  * @returns {{branchTarget: string, limit: number, status?: string}}
  */
 export function parseRunArgs(args = []) {
   let limit = 10;
   let branchTarget = "current";
+  let branchSet = false;
+  let limitSet = false;
   let status = undefined;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if ((arg === "-n" || arg === "--limit") && i + 1 < args.length) {
-      const parsed = parseInt(args[++i], 10);
-      if (!isNaN(parsed) && parsed > 0) {
-        limit = parsed;
-      }
+    if (arg === "-n" || arg === "--limit") {
+      limit = requirePositiveInt(arg, requireOptionValue(args, i++));
     } else if (arg.startsWith("-n=") || arg.startsWith("--limit=")) {
-      const parsed = parseInt(arg.slice(arg.indexOf("=") + 1), 10);
-      if (!isNaN(parsed) && parsed > 0) {
-        limit = parsed;
-      }
-    } else if ((arg === "-b" || arg === "--branch") && i + 1 < args.length) {
-      branchTarget = args[++i];
+      const eq = arg.indexOf("=");
+      limit = requirePositiveInt(arg.slice(0, eq), arg.slice(eq + 1));
+    } else if (arg === "-b" || arg === "--branch") {
+      branchTarget = requireOptionValue(args, i++);
     } else if (arg.startsWith("-b=") || arg.startsWith("--branch=")) {
-      branchTarget = arg.slice(arg.indexOf("=") + 1);
-    } else if ((arg === "-s" || arg === "--status") && i + 1 < args.length) {
-      status = args[++i];
+      branchTarget = requireEqualsValue(arg);
+    } else if (arg === "-s" || arg === "--status") {
+      status = requireRunStatus(requireOptionValue(args, i++));
     } else if (arg.startsWith("-s=") || arg.startsWith("--status=")) {
-      status = arg.slice(arg.indexOf("=") + 1);
+      status = requireRunStatus(arg.slice(arg.indexOf("=") + 1));
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
     } else if (/^\d+$/.test(arg)) {
-      const parsed = parseInt(arg, 10);
-      if (!isNaN(parsed) && parsed > 0) {
-        limit = parsed;
+      if (limitSet) {
+        throw new Error(`Unexpected argument: ${arg}`);
       }
-    } else if (arg && !arg.startsWith("-")) {
+      limit = requirePositiveInt("limit", arg);
+      limitSet = true;
+    } else {
+      if (branchSet) {
+        throw new Error(`Unexpected argument: ${arg}`);
+      }
       branchTarget = arg;
+      branchSet = true;
     }
   }
 
@@ -145,7 +154,8 @@ Arguments:
 Options:
   -b, --branch <name>          Filter workflow runs by branch
   -n, --limit <num>            Maximum number of runs to list (default: 10)
-  -s, --status <status>        Filter by run status or conclusion (e.g. 'completed', 'in_progress', 'failure')
+  -s, --status <status>        Filter by run status or conclusion (e.g. 'completed', 'in_progress', 'failure');
+                               unknown values are rejected
   -h, --help                   Show this help message
 
 Environment Variables:
@@ -160,7 +170,14 @@ async function main() {
     printHelp();
     process.exit(0);
   }
-  const { branchTarget, limit, status } = parseRunArgs(args);
+  let parsedArgs;
+  try {
+    parsedArgs = parseRunArgs(args);
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
+  const { branchTarget, limit, status } = parsedArgs;
 
   let branch;
   if (branchTarget === "all") {
@@ -205,9 +222,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

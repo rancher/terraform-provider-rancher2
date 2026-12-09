@@ -480,11 +480,7 @@ export class TurnTracker {
 
             if (toolName === "update_topic") {
               const title = toolArgs.title || "";
-              const objective =
-                toolArgs.strategic_intent ||
-                toolArgs.objective ||
-                toolArgs.summary ||
-                "";
+              const objective = toolArgs.strategic_intent || "";
               const summary = toolArgs.summary || "";
               if (
                 tracker.requireTopic &&
