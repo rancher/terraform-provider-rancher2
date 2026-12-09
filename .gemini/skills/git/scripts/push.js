@@ -1,11 +1,46 @@
 #!/usr/bin/env node
 import { simpleGit } from "simple-git";
+import { isMainModule } from "./is-main-module.js";
 
 export const PROTECTED_BRANCHES = ["main", "master"];
 export const CANONICAL_UPSTREAM_PATTERNS = [
   /[/:](rancher)\//i,
   /[/:](rancher-sandbox)\//i,
 ];
+
+/**
+ * Rejects branch arguments that git would read as a refspec or that are not valid branch
+ * names. `feat:main`, `HEAD:main`, `:feature` (delete) and `+feat` (forced refspec) would
+ * otherwise slip past the protected-branch checks, which only inspect the string itself.
+ * @param {string} branch
+ */
+export function assertPlainBranchName(branch) {
+  if (branch.includes(":") || branch.startsWith("+")) {
+    throw new Error(
+      `Invalid branch '${branch}': refspecs (':' or a leading '+') are not allowed. Pass a branch name.`,
+    );
+  }
+  // Mirrors the rules of `git check-ref-format --branch`, so the check also holds for
+  // callers that cannot run git (pushBranch additionally asks git itself).
+  if (
+    branch.startsWith("-") ||
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock") ||
+    branch.includes("..") ||
+    branch.includes("//") ||
+    branch.includes("@{") ||
+    branch === "@" ||
+    /[\s~^?*[\\]/.test(branch) ||
+    [...branch].some(
+      (c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f,
+    ) ||
+    branch.split("/").some((part) => part.startsWith("."))
+  ) {
+    throw new Error(`Invalid branch name '${branch}'.`);
+  }
+}
 
 /**
  * Validates push remote and branch against repository safety guardrails.
@@ -23,6 +58,8 @@ export function validatePushTarget({
   if (!branch || branch === "HEAD") {
     throw new Error("Cannot push on a detached HEAD.");
   }
+
+  assertPlainBranchName(branch);
 
   const normalizedBranch = branch.toLowerCase().trim();
   const branchLeaf = normalizedBranch.split("/").pop();
@@ -128,7 +165,7 @@ export async function checkBranchAncestry({ git, remote, branch }) {
     const countStr = await git.raw([
       "rev-list",
       "--count",
-      `${branch}..${remote}/${branch}`,
+      `refs/heads/${branch}..refs/remotes/${remote}/${branch}`,
     ]);
     const behindCount = parseInt(countStr.trim(), 10);
     if (!isNaN(behindCount) && behindCount > 0) {
@@ -187,41 +224,35 @@ export async function pushBranch({
 
   validatePushTarget({ remote, branch: targetBranch, remotesList });
 
-  if (!dryRun) {
-    if (force) {
-      try {
-        await git.fetch(remote, targetBranch);
-      } catch (err) {
-        const errMsg = (err?.message || "").toLowerCase();
-        const isMissingBranch =
-          errMsg.includes("couldn't find remote ref") ||
-          errMsg.includes("could not find remote ref") ||
-          (errMsg.includes("remote branch") && errMsg.includes("not found")) ||
-          errMsg.includes("did not match any file(s) known to git");
-        if (!isMissingBranch) {
-          throw new Error(
-            `Failed to refresh tracking ref for '${remote}/${targetBranch}' prior to force-with-lease: ${err?.message || err}. Force push must fail closed when remote is unreachable.`,
-            { cause: err },
-          );
-        }
-      }
-    } else {
-      const ancestry = await checkBranchAncestry({
-        git,
-        remote,
-        branch: targetBranch,
-      });
-      if (ancestry.isBehind) {
-        throw new Error(
-          `Local branch '${targetBranch}' is behind '${remote}/${targetBranch}' by ${ancestry.behindCount} commit(s). Pull or rebase remote changes before pushing, or use --force to overwrite.`,
-        );
-      }
+  try {
+    await git.raw(["check-ref-format", "--branch", targetBranch]);
+  } catch (err) {
+    throw new Error(
+      `Invalid branch name '${targetBranch}': ${err?.message || err}`,
+      { cause: err },
+    );
+  }
+
+  // A force push must NOT fetch first: fetching moves `<remote>/<branch>` to the current
+  // remote tip, so `--force-with-lease` would always match and overwrite commits this clone
+  // has never seen. The lease is checked against the tracking ref as last fetched, and
+  // `--force-if-includes` additionally requires that tip to be part of the local history.
+  if (!dryRun && !force) {
+    const ancestry = await checkBranchAncestry({
+      git,
+      remote,
+      branch: targetBranch,
+    });
+    if (ancestry.isBehind) {
+      throw new Error(
+        `Local branch '${targetBranch}' is behind '${remote}/${targetBranch}' by ${ancestry.behindCount} commit(s). Pull or rebase remote changes before pushing, or use --force to overwrite.`,
+      );
     }
   }
 
   const flags = [];
   if (force) {
-    flags.push("--force-with-lease");
+    flags.push("--force-with-lease", "--force-if-includes");
   }
   if (setUpstream) {
     flags.push("-u");
@@ -230,7 +261,13 @@ export async function pushBranch({
     flags.push("--dry-run");
   }
 
-  await git.push(remote, targetBranch, flags);
+  // An explicit refspec keeps git from expanding the name against other refs (tags,
+  // remote-tracking branches) and pins the destination to the same branch name.
+  await git.push(
+    remote,
+    `refs/heads/${targetBranch}:refs/heads/${targetBranch}`,
+    flags,
+  );
 
   return {
     remote,
@@ -245,7 +282,8 @@ export async function pushBranch({
 /**
  * Parses CLI arguments for push command.
  * @param {Array<string>} args
- * @returns {{remote: string, branch: string, force: boolean, setUpstream: boolean, dryRun: boolean, help: boolean}}
+ * @returns {{remote: string, branch: string, force: boolean, setUpstream: boolean, dryRun: boolean, help: boolean,
+ *   error?: string}}
  */
 export function parsePushArgs(args) {
   let remote = "origin";
@@ -256,6 +294,9 @@ export function parsePushArgs(args) {
   let help = false;
 
   const positionals = [];
+
+  // A missing -r/-b value must not silently fall back to the default remote or current branch
+  let error = null;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -276,16 +317,26 @@ export function parsePushArgs(args) {
       if (i + 1 < args.length && !args[i + 1].startsWith("-")) {
         remote = args[i + 1];
         i++;
+      } else {
+        error ??= `Option '${arg}' requires a value.`;
       }
     } else if (arg.startsWith("-r=") || arg.startsWith("--remote=")) {
       remote = arg.slice(arg.indexOf("=") + 1);
+      if (!remote) {
+        error ??= `Option '${arg.slice(0, arg.indexOf("="))}' requires a value.`;
+      }
     } else if (arg === "-b" || arg === "--branch") {
       if (i + 1 < args.length && !args[i + 1].startsWith("-")) {
         branch = args[i + 1];
         i++;
+      } else {
+        error ??= `Option '${arg}' requires a value.`;
       }
     } else if (arg.startsWith("-b=") || arg.startsWith("--branch=")) {
       branch = arg.slice(arg.indexOf("=") + 1);
+      if (!branch) {
+        error ??= `Option '${arg.slice(0, arg.indexOf("="))}' requires a value.`;
+      }
     } else if (!arg.startsWith("-")) {
       positionals.push(arg);
     }
@@ -303,7 +354,8 @@ export function parsePushArgs(args) {
     }
   }
 
-  return { remote, branch, force, setUpstream, dryRun, help };
+  const result = { remote, branch, force, setUpstream, dryRun, help };
+  return error ? { ...result, error } : result;
 }
 
 /**
@@ -317,7 +369,8 @@ Pushes local commits safely to your personal fork remote with ancestry and branc
 Options:
   -r, --remote <remote>   Target remote (default: 'origin')
   -b, --branch <branch>   Target branch (default: current branch)
-  -f, --force             Safe force-push with '--force-with-lease'
+  -f, --force             Safe force-push with '--force-with-lease --force-if-includes'
+                          (no fetch first, so commits this clone has not seen are kept)
   -u, --set-upstream      Set upstream tracking on push
   -n, --dry-run           Perform dry-run push check without modifying remote
   -h, --help              Show this help message
@@ -326,6 +379,10 @@ Guardrails:
   - Pushes directly to 'upstream' or canonical upstream repositories are strictly blocked.
   - Pushes directly to 'main' or 'master' on any remote are strictly blocked.
   - Pushes from detached HEAD are strictly blocked.
+  - Refspecs ('src:dst', ':branch', '+branch') and invalid branch names are rejected; the
+    branch is always pushed as 'refs/heads/<branch>:refs/heads/<branch>'.
+  - A rejected force push ("stale info" or "remote ref updated since checkout") means the
+    remote has commits you have not integrated: fetch, review, rebase, then push again.
 `);
 }
 
@@ -336,6 +393,10 @@ async function main() {
   if (parsed.help) {
     printHelp();
     process.exit(0);
+  }
+  if (parsed.error) {
+    console.error(`❌ ${parsed.error}`);
+    process.exit(1);
   }
 
   try {
@@ -364,9 +425,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

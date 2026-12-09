@@ -5,6 +5,7 @@ import {
   getRepoDetails,
   parsePrTarget,
 } from "./auth.js";
+import { isMainModule } from "./is-main-module.js";
 
 export const MINIMIZE_COMMENT_MUTATION = `
 mutation MinimizeComment($input: MinimizeCommentInput!) {
@@ -390,9 +391,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

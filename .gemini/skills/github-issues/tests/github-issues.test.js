@@ -170,6 +170,26 @@ test("github-issues skill - auth helpers", async (t) => {
   );
 
   await t.test(
+    "parseIssueRef rejects issue number zero and zero-padded numbers",
+    () => {
+      for (const bad of [
+        "0",
+        "#0",
+        0,
+        "007",
+        "acme/repo#0",
+        "https://github.com/acme/repo/issues/0",
+      ]) {
+        assert.throws(
+          () => parseIssueRef(bad),
+          /Invalid issue reference/,
+          `expected ${String(bad)} to be rejected`,
+        );
+      }
+    },
+  );
+
+  await t.test(
     "getOctokit falls back to the gh token for GraphQL HTTP and payload auth errors",
     async () => {
       for (const mode of ["http401", "payload"]) {
@@ -1189,6 +1209,11 @@ test("github-issues skill - every script prints usage for --help", async (t) => 
         label: "relative from skill dir",
         cwd: skillDir,
         file: `./scripts/${script}`,
+      },
+      {
+        label: "path without .js",
+        cwd: repoRoot,
+        file: path.join(scriptsDir, script.replace(/\.js$/, "")),
       },
     ];
     if (fs.existsSync(symlinkScriptsDir)) {

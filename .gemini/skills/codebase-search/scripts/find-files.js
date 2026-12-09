@@ -3,11 +3,15 @@ import { Buffer } from "node:buffer";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  escapesRoot,
   filterExcludedByAIExclude,
   getRepoRoot,
   isExcludedByAIExclude,
+  printWarnings,
   resolveSearchBinary,
   runCommand,
+  stderrWarnings,
+  stripDotSlash,
   validateRepoPath,
 } from "./utils.js";
 
@@ -21,10 +25,16 @@ Arguments:
   pattern                       Name or pattern to match (e.g. "provider", "*.go")
   path                          Root directory to search in (default: ".")
 
+Paths are relative to the repository root, not the current directory; "." is always the repository root.
+A lone argument that looks like a path (contains "/" or is ".") and names an existing directory is
+used as the search path, even without filter options.
+Use "--" to end options. Extra positional arguments are rejected.
+
 Options:
   -p, --pattern <pattern>       Search pattern or glob
   -d, --path, --dir <dir>       Search directory path
-  -e, --ext <extension>         Filter by file extension (e.g. "go", "md", "json")
+  -e, --ext <extension>         Filter by file extension (e.g. "go", "md", "json"); combined with a
+                                glob pattern, only files matching both are returned
   -t, --type <file|dir|all>     Filter by type: file (default), dir, or all
   -m, --max-depth <depth>       Maximum directory recursion depth
       --hidden                  Include hidden files and directories
@@ -41,6 +51,10 @@ Examples:
   node find-files.js -e go internal/
   node find-files.js -p "*test*" --type file
   node find-files.js --hidden --max-depth 2
+  node find-files.js internal/provider
+
+If ripgrep reports errors for some paths (e.g. unreadable files) but still lists files, the
+results are kept and the errors are reported as warnings (on stderr, or "warnings" in --json).
 `.trim();
 
 /**
@@ -64,14 +78,24 @@ export function parseFindFilesArgs(args = []) {
     help: false,
   };
 
-  if (args.includes("--json")) {
+  const optionsEnd = args.indexOf("--");
+  if (
+    (optionsEnd === -1 ? args : args.slice(0, optionsEnd)).includes("--json")
+  ) {
     options.json = true;
   }
 
   const positionals = [];
+  let patternFromFlag = false;
+  let pathFromFlag = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
 
     if (arg === "-h" || arg === "--help") {
       options.help = true;
@@ -115,6 +139,7 @@ export function parseFindFilesArgs(args = []) {
         return options;
       }
       options.pattern = val;
+      patternFromFlag = true;
       continue;
     }
 
@@ -136,6 +161,7 @@ export function parseFindFilesArgs(args = []) {
         return options;
       }
       options.searchPath = val;
+      pathFromFlag = true;
       continue;
     }
 
@@ -265,7 +291,19 @@ export function parseFindFilesArgs(args = []) {
     }
   }
 
-  // Map positional arguments if not set by flags
+  // Map positional arguments onto whatever the flags left unset
+  const slots = [];
+  if (!patternFromFlag) {
+    slots.push("pattern");
+  }
+  if (!pathFromFlag) {
+    slots.push("searchPath");
+  }
+  if (positionals.length > slots.length) {
+    options.error = `Unexpected argument: '${positionals[slots.length]}'`;
+    return options;
+  }
+
   const hasFilterOptions =
     options.extensions.length > 0 ||
     options.type !== "file" ||
@@ -277,42 +315,52 @@ export function parseFindFilesArgs(args = []) {
     positionals[0] === "." ||
     positionals[0]?.includes("/");
 
-  if (!options.pattern && positionals.length > 0) {
-    if (
-      positionals.length === 1 &&
-      hasFilterOptions &&
-      isPositionalPath &&
-      options.searchPath === "."
-    ) {
+  if (
+    positionals.length === 1 &&
+    !patternFromFlag &&
+    !pathFromFlag &&
+    isPositionalPath
+  ) {
+    if (hasFilterOptions) {
       options.searchPath = positionals[0];
     } else {
+      // Without filters a path-like word stays a pattern unless findFiles finds a directory by that name.
       options.pattern = positionals[0];
-      if (positionals.length > 1 && options.searchPath === ".") {
-        options.searchPath = positionals[1];
-      }
+      options.patternMayBePath = true;
     }
-  } else if (positionals.length > 0 && options.searchPath === ".") {
-    options.searchPath = positionals[0];
+  } else {
+    positionals.forEach((value, idx) => {
+      options[slots[idx]] = value;
+    });
   }
 
   return options;
 }
 
 import globToRegExp from "glob-to-regexp";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Checks which directory paths are ignored by git in bulk.
+ * Paths are passed NUL-separated on stdin, so large directories cannot overflow the argument list
+ * and names containing newlines survive.
  * @param {Array<string>} dirPaths
  * @param {string} repoRoot
+ * @param {object} [inject]
+ * @param {Function} [inject.runCmd=runCommand]
  * @returns {Promise<Set<string>>}
  */
-export async function getIgnoredDirectories(dirPaths, repoRoot) {
+export async function getIgnoredDirectories(
+  dirPaths,
+  repoRoot,
+  { runCmd = runCommand } = {},
+) {
   if (!dirPaths || dirPaths.length === 0) {
     return new Set();
   }
 
   const pathsWithSlash = dirPaths.map((p) => (p.endsWith("/") ? p : `${p}/`));
-  const res = await runCommand(
+  const res = await runCmd(
     "git",
     [
       "-C",
@@ -320,10 +368,13 @@ export async function getIgnoredDirectories(dirPaths, repoRoot) {
       "-c",
       "core.quotepath=false",
       "check-ignore",
-      "--",
-      ...pathsWithSlash,
+      "--stdin",
+      "-z",
     ],
-    { cwd: repoRoot },
+    {
+      cwd: repoRoot,
+      input: pathsWithSlash.map((p) => `${p}\0`).join(""),
+    },
   );
 
   if (!res.success) {
@@ -336,8 +387,8 @@ export async function getIgnoredDirectories(dirPaths, repoRoot) {
   }
 
   const ignoredLines = (res.stdout || "")
-    .split("\n")
-    .map((l) => l.trim().replace(/\/+$/, ""))
+    .split("\0")
+    .map((l) => l.replace(/\/+$/, ""))
     .filter(Boolean);
   return new Set(ignoredLines);
 }
@@ -442,6 +493,27 @@ export async function findFiles(
   }
 
   const repoRoot = await getRepoRoot();
+
+  // A lone path-like positional that names an existing directory is a search path, not a pattern.
+  if (
+    options.patternMayBePath &&
+    !escapesRoot(
+      path.relative(repoRoot, path.resolve(repoRoot, options.pattern)),
+    )
+  ) {
+    const stat = await fs
+      .stat(path.resolve(repoRoot, options.pattern))
+      .catch(() => null);
+    if (stat?.isDirectory()) {
+      options = {
+        ...options,
+        pattern: "",
+        searchPath: options.pattern,
+        patternMayBePath: false,
+      };
+    }
+  }
+
   const rawTarget =
     options.searchPath && options.searchPath !== "." ? options.searchPath : ".";
   const pathCheck = await validateRepoPath(rawTarget, repoRoot);
@@ -530,19 +602,28 @@ export async function findFiles(
     }
   }
 
-  // Handle explicit glob patterns directly via rga
-  if (options.pattern && /[*?[\]]/.test(options.pattern)) {
-    if (!options.type || options.type === "file") {
-      rgaArgs.push("-g", options.pattern);
-    }
+  // Handle explicit glob patterns directly via rga. rg ORs multiple -g include globs, so when
+  // extension globs are present the pattern is applied afterwards to get their intersection.
+  // For type dir/all the pattern never goes to rg; it is applied below to files and directories together.
+  const hasGlobPattern =
+    Boolean(options.pattern) && /[*?[\]]/.test(options.pattern);
+  const isFileType = !options.type || options.type === "file";
+  const filterGlobInJs =
+    hasGlobPattern && isFileType && options.extensions?.length > 0;
+  if (hasGlobPattern && isFileType && !filterGlobInJs) {
+    rgaArgs.push("-g", options.pattern);
   }
 
-  rgaArgs.push(relTarget);
+  rgaArgs.push("--", relTarget);
 
   const res = await runCmd(binary, rgaArgs, { cwd: repoRoot });
+  let warnings = [];
   if (!res.success) {
     if (res.code === 1 && !res.stderr?.trim()) {
       // Legitimate zero-matches/zero-files case
+    } else if (res.code === 2 && res.stdout?.trim()) {
+      // Some paths could not be read; keep the files listed elsewhere and report the errors
+      warnings = stderrWarnings(res.stderr);
     } else {
       return {
         files: [],
@@ -552,11 +633,25 @@ export async function findFiles(
       };
     }
   }
+  const withWarnings = (result) =>
+    warnings.length > 0 ? { ...result, warnings } : result;
 
   let lines = (res.stdout || "")
     .split("\n")
     .map((l) => l.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((l) => (relTarget === "." ? stripDotSlash(l) : l));
+
+  if (filterGlobInJs) {
+    const result = filterByGlob(options.pattern, [], lines, {
+      ...options,
+      type: "all",
+    });
+    if (result.error) {
+      return { files: [], total: 0, truncated: false, error: result.error };
+    }
+    lines = result.lines;
+  }
 
   // If pattern is a simple substring (no glob wildcards), filter lines accordingly
   if (options.pattern && !/[*?[\]]/.test(options.pattern)) {
@@ -631,7 +726,7 @@ export async function findFiles(
   const maxBytes = options.maxBytes || 50000;
 
   if (total === 0) {
-    return { files: [], total: 0, truncated: false };
+    return withWarnings({ files: [], total: 0, truncated: false });
   }
 
   const slicedFiles = [];
@@ -654,7 +749,7 @@ export async function findFiles(
     truncated = true;
   }
 
-  return { files: slicedFiles, total, truncated };
+  return withWarnings({ files: slicedFiles, total, truncated });
 }
 
 /**
@@ -699,7 +794,7 @@ async function main() {
 
   if (options.help) {
     console.log(USAGE);
-    process.exit(0);
+    return;
   }
 
   if (options.error) {
@@ -708,7 +803,8 @@ async function main() {
     } else {
       console.error(`Error: ${options.error}\n\n${USAGE}`);
     }
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   try {
@@ -720,18 +816,21 @@ async function main() {
       } else {
         console.error(`Error searching files: ${result.error}`);
       }
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
-      process.exit(0);
+      return;
     }
+
+    printWarnings(result.warnings);
 
     if (result.files.length === 0) {
       const criteria = options.pattern ? ` matching "${options.pattern}"` : "";
       console.log(`No files found${criteria} in ${options.searchPath}`);
-      process.exit(0);
+      return;
     }
 
     for (const file of result.files) {
@@ -747,20 +846,16 @@ async function main() {
         `\nFound ${result.total} file${result.total === 1 ? "" : "s"}.`,
       );
     }
-    process.exit(0);
   } catch (err) {
     if (options.json) {
       console.log(JSON.stringify({ error: err?.message || String(err) }));
     } else {
       console.error(`Error: ${err?.message || String(err)}`);
     }
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

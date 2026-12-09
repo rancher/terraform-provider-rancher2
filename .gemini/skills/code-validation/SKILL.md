@@ -67,7 +67,7 @@ node .gemini/skills/code-validation/scripts/test.js [mode]
 
 Available modes: `unit`, `compile`, `acc`, `acc-relay`, `workflow-scripts`, `agent-scripts`, `release-scripts`, `all`.
 
-Make-backed modes fall back to conventional targets when the primary target is missing: `unit` → `test`, `compile` → `build`, `acc` → `testacc`, `acc-relay` → `acc`/`testacc`. `workflow-scripts` searches `.github/workflows/scripts/` recursively, and `release-scripts` searches `scripts/` recursively. Without a `test-all` target, `all` runs unit tests plus every Node script suite that has test files.
+Make-backed modes fall back to conventional targets when the primary target is missing: `unit` → `test`, `compile` → `build`, `acc` → `testacc`, `acc-relay` → `acc`/`testacc`. `workflow-scripts` searches `.github/workflows/scripts/` recursively, and `release-scripts` searches `scripts/` recursively. Without a `test-all` target, `all` runs unit tests plus every Node script suite that has test files. Node script suites run their test files in sorted path order, and when `GIT_CONFIG_GLOBAL` is `/dev/null` they get a temporary empty global Git config (removed afterwards) so tests that run `git config --global` work without touching your real config.
 
 ### 3. Automated Code Formatting
 

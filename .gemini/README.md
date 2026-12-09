@@ -115,6 +115,13 @@ npm --prefix .gemini run update -- /path/to/canonical-repo/.gemini
 node .gemini/orchestrator/gemini-dir-update.js /path/to/canonical-repo/.gemini --dry-run
 ```
 
+How the update picks its target and what it removes:
+
+- **Target.** Without `--target`, the target is the Git top-level of the current directory. Under `npm run update` it is the Git top-level of `INIT_CWD`, the directory npm was started from; outside that script `INIT_CWD` is ignored. A trailing `.gemini` is stripped first. The script refuses a default target that has no `.git`, so pass `--target <path>` to install into a directory that is not a repository root.
+- **Type changes.** If a file became a directory, or a directory became a file, the old target entry is removed before copying.
+- **Pruning.** Each sync writes `.gemini/.platform-manifest.json` with the files it installed; commit it. The next sync prunes only stale files listed there, then removes directories left empty. Any other file under `.gemini/` belongs to the repository and is kept. The first sync that has no manifest prunes nothing and lists the target-only files it kept, so remove stale platform files from older syncs by hand.
+- **Summary.** The returned summary lists `prunedEntries`, `keptUnmanagedEntries` and `typeConflictsRemoved`.
+
 ### Running Code Validation Skill
 
 ```bash

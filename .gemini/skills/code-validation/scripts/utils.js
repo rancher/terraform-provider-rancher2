@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,7 +58,7 @@ export async function fileExists(targetPath) {
 /**
  * Reports whether the module identified by `metaUrl` is the process entry point.
  * Real paths are compared so the check also holds when the script is invoked
- * through a symlink (e.g. `.agents/skills/...` -> `.gemini/skills/...`).
+ * through a symlink (e.g. `.agents/skills/...` -> `.gemini/skills/...`) or without the `.js` extension.
  * @param {string} metaUrl - The caller's `import.meta.url`
  * @param {string} [argv1=process.argv[1]] - The entry script path
  * @returns {boolean}
@@ -67,9 +68,9 @@ export function isMainModule(metaUrl, argv1 = process.argv[1]) {
     return false;
   }
   try {
-    return (
-      realpathSync(path.resolve(argv1)) === realpathSync(fileURLToPath(metaUrl))
-    );
+    // Resolve the entry the same way Node does (adds `.js` when the path has no extension).
+    const entry = createRequire(metaUrl).resolve(path.resolve(argv1));
+    return realpathSync(entry) === realpathSync(fileURLToPath(metaUrl));
   } catch {
     return false;
   }
@@ -77,7 +78,9 @@ export function isMainModule(metaUrl, argv1 = process.argv[1]) {
 
 /**
  * Reports whether the makefile in `cwd` defines `target`.
- * Uses a dry run (`make -n`) so no recipe executes; a missing makefile or rule reports false.
+ * Uses a dry run (`make -n`), which prints recipes instead of running them, except recipe lines
+ * that reference `$(MAKE)` or start with `+`: make runs those even under `-n` (a recursive
+ * `$(MAKE)` inherits `-n`). A missing makefile or rule reports false.
  * @param {string} target - Make target name
  * @param {object} [options]
  * @param {string} [options.cwd] - Directory containing the makefile

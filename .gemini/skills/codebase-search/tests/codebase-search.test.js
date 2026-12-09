@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { URL, fileURLToPath } from "node:url";
 import globToRegExp from "glob-to-regexp";
 import { extractText, parseExtractArgs } from "../scripts/extract-text.js";
 import {
@@ -14,12 +15,14 @@ import {
   parseFindFilesArgs,
 } from "../scripts/find-files.js";
 import {
+  collapseSeparators,
   grepContent,
   parseGrepArgs,
   parseRgaLineFile,
 } from "../scripts/grep.js";
 import { launchInteractive } from "../scripts/interactive.js";
 import {
+  escapesRoot,
   fileExists,
   filterExcludedByAIExclude,
   getRepoRoot,
@@ -27,6 +30,7 @@ import {
   isExcludedByAIExclude,
   resolveSearchBinary,
   runCommand,
+  stripDotSlash,
   truncateOutput,
   truncateStringToByteLimit,
   validateRepoPath,
@@ -320,6 +324,69 @@ test("codebase-search skill - utils.js", async (t) => {
       );
       const filtered = await filterExcludedByAIExclude(largePaths, root);
       assert.strictEqual(filtered.length, 5000);
+    },
+  );
+
+  await t.test("escapesRoot only flags real parent traversal", () => {
+    assert.strictEqual(escapesRoot(".."), true);
+    assert.strictEqual(escapesRoot(`..${path.sep}etc`), true);
+    assert.strictEqual(escapesRoot("/etc"), true);
+    assert.strictEqual(escapesRoot("..cache"), false);
+    assert.strictEqual(escapesRoot("dir/..hidden"), false);
+    assert.strictEqual(escapesRoot(""), false);
+  });
+
+  await t.test(
+    "validateRepoPath accepts names that begin with ..",
+    async () => {
+      const tmpDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), "dotdot-name-test-"),
+      );
+      try {
+        await fs.mkdir(path.join(tmpDir, "..cache"));
+        const ok = await validateRepoPath("..cache", tmpDir);
+        assert.strictEqual(ok.valid, true);
+        const missing = await validateRepoPath(
+          "..not-yet-created/file",
+          tmpDir,
+        );
+        assert.strictEqual(missing.valid, true);
+        const escaped = await validateRepoPath("../outside", tmpDir);
+        assert.strictEqual(escaped.valid, false);
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test("runCommand writes input to stdin and closes it", async () => {
+    const res = await runCommand("cat", [], { input: "a\0b\n" });
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.stdout, "a\0b\n");
+  });
+
+  await t.test(
+    "scripts run their main entry when invoked without the .js extension",
+    async () => {
+      const scriptsDir = fileURLToPath(new URL("../scripts/", import.meta.url));
+      for (const name of [
+        "grep",
+        "find-files",
+        "extract-text",
+        "interactive",
+      ]) {
+        const help = await runCommand(process.execPath, [
+          path.join(scriptsDir, name),
+          "-h",
+        ]);
+        assert.strictEqual(help.code, 0, `${name}: ${help.stderr}`);
+        assert.match(help.stdout, /Usage:/, `${name} printed no usage`);
+      }
+      const bad = await runCommand(process.execPath, [
+        path.join(scriptsDir, "grep"),
+        "--no-such-flag",
+      ]);
+      assert.strictEqual(bad.code, 1);
     },
   );
 });
@@ -923,6 +990,284 @@ test("codebase-search skill - find-files.js", async (t) => {
       );
       assert.strictEqual(res.total, 2);
       assert.deepStrictEqual(res.files, ["empty-dir", "empty-dir/nested"]);
+    },
+  );
+
+  await t.test(
+    "parseFindFilesArgs rejects positionals beyond the unset slots",
+    () => {
+      assert.strictEqual(
+        parseFindFilesArgs(["a", "b", "c"]).error,
+        "Unexpected argument: 'c'",
+      );
+      assert.strictEqual(
+        parseFindFilesArgs(["-p", "x", "dir", "extra"]).error,
+        "Unexpected argument: 'extra'",
+      );
+      assert.strictEqual(
+        parseFindFilesArgs(["-d", "dir", "pat", "extra"]).error,
+        "Unexpected argument: 'extra'",
+      );
+      assert.strictEqual(
+        parseFindFilesArgs(["-p", "x", "-d", "y", "z"]).error,
+        "Unexpected argument: 'z'",
+      );
+
+      const patternFlag = parseFindFilesArgs(["-p", "x", "dir"]);
+      assert.strictEqual(patternFlag.error, undefined);
+      assert.strictEqual(patternFlag.searchPath, "dir");
+
+      const pathFlag = parseFindFilesArgs(["-d", "dir", "pat"]);
+      assert.strictEqual(pathFlag.pattern, "pat");
+      assert.strictEqual(pathFlag.searchPath, "dir");
+    },
+  );
+
+  await t.test(
+    "parseFindFilesArgs treats arguments after -- as positionals",
+    () => {
+      const opts = parseFindFilesArgs(["--", "-foo", "--json"]);
+      assert.strictEqual(opts.error, undefined);
+      assert.strictEqual(opts.pattern, "-foo");
+      assert.strictEqual(opts.searchPath, "--json");
+      assert.strictEqual(opts.json, false);
+    },
+  );
+
+  await t.test(
+    "parseFindFilesArgs marks a lone path-like positional as a possible search path",
+    () => {
+      const opts = parseFindFilesArgs(["internal/"]);
+      assert.strictEqual(opts.pattern, "internal/");
+      assert.strictEqual(opts.patternMayBePath, true);
+
+      const bare = parseFindFilesArgs(["internal"]);
+      assert.strictEqual(bare.patternMayBePath, undefined);
+
+      const filtered = parseFindFilesArgs(["-e", "go", "internal/"]);
+      assert.strictEqual(filtered.searchPath, "internal/");
+      assert.strictEqual(filtered.pattern, "");
+    },
+  );
+
+  await t.test(
+    "findFiles searches an existing directory named by a path-like pattern",
+    async () => {
+      let captured = [];
+      const mockRunCmd = async (bin, args) => {
+        captured = args;
+        return {
+          success: true,
+          code: 0,
+          stdout: ".gemini/skills/x/SKILL.md\n",
+          stderr: "",
+        };
+      };
+      const res = await findFiles(
+        { pattern: ".gemini/skills", patternMayBePath: true, type: "file" },
+        { runCmd: mockRunCmd, searchBinary: "rg" },
+      );
+      assert.deepStrictEqual(captured.slice(-2), ["--", ".gemini/skills"]);
+      assert.deepStrictEqual(res.files, [".gemini/skills/x/SKILL.md"]);
+
+      const missing = await findFiles(
+        { pattern: "no/such/dir", patternMayBePath: true, type: "file" },
+        { runCmd: mockRunCmd, searchBinary: "rg" },
+      );
+      assert.deepStrictEqual(captured.slice(-2), ["--", "."]);
+      assert.strictEqual(missing.total, 0);
+    },
+  );
+
+  await t.test(
+    "findFiles intersects extension filters with a glob pattern",
+    async () => {
+      const all = ["a.go", "pkg/b_test.go", "c_test.md", "d.md"];
+      let captured = [];
+      // Emulates rg, which returns files matching ANY of the -g include globs.
+      const mockRunCmd = async (bin, args) => {
+        captured = args;
+        const globs = args.filter((a, i) => args[i - 1] === "-g");
+        const regs = globs.map((g) =>
+          globToRegExp(g, { extended: true, flags: "i" }),
+        );
+        const out = all.filter(
+          (file) =>
+            regs.length === 0 || regs.some((r) => r.test(path.basename(file))),
+        );
+        return {
+          success: true,
+          code: 0,
+          stdout: out.join("\n") + "\n",
+          stderr: "",
+        };
+      };
+      const res = await findFiles(
+        { pattern: "*test*", extensions: ["go"], type: "file" },
+        { runCmd: mockRunCmd, searchBinary: "rg" },
+      );
+      assert.ok(!captured.includes("*test*"));
+      assert.deepStrictEqual(res.files, ["pkg/b_test.go"]);
+
+      // type all: rg gets only the extension globs, and the glob is applied to files with the directories
+      const resAll = await findFiles(
+        {
+          pattern: "*test*",
+          extensions: ["go"],
+          type: "all",
+          limit: 10000,
+          maxBytes: 10000000,
+        },
+        { runCmd: mockRunCmd, searchBinary: "rg" },
+      );
+      assert.ok(!captured.includes("*test*"));
+      assert.ok(resAll.files.includes("pkg/b_test.go"));
+      for (const excluded of ["a.go", "c_test.md", "d.md"]) {
+        assert.ok(!resAll.files.includes(excluded), excluded);
+      }
+    },
+  );
+
+  await t.test("findFiles passes -- before the search path", async () => {
+    let captured = [];
+    const mockRunCmd = async (bin, args) => {
+      captured = args;
+      return { success: true, code: 0, stdout: "", stderr: "" };
+    };
+    await findFiles(
+      { searchPath: "--no-ignore-files", type: "file" },
+      { runCmd: mockRunCmd, searchBinary: "rg" },
+    );
+    assert.deepStrictEqual(captured.slice(-2), ["--", "--no-ignore-files"]);
+  });
+
+  await t.test(
+    "findFiles strips ./ prefixes so -t dir lists each directory once",
+    async () => {
+      const mockRunCmd = async () => ({
+        success: true,
+        code: 0,
+        stdout: "./internal/a.go\n./internal/sub/b.go\n",
+        stderr: "",
+      });
+      const mockEnumerate = async () => ["internal", "internal/sub"];
+      const res = await findFiles(
+        { type: "dir" },
+        {
+          runCmd: mockRunCmd,
+          searchBinary: "rg",
+          enumerateDirs: mockEnumerate,
+        },
+      );
+      assert.deepStrictEqual(res.files, ["internal", "internal/sub"]);
+
+      const all = await findFiles(
+        { type: "all" },
+        {
+          runCmd: mockRunCmd,
+          searchBinary: "rg",
+          enumerateDirs: mockEnumerate,
+        },
+      );
+      assert.deepStrictEqual(all.files, [
+        "internal",
+        "internal/a.go",
+        "internal/sub",
+        "internal/sub/b.go",
+      ]);
+    },
+  );
+
+  await t.test(
+    "findFiles keeps listed files and reports warnings when rg exits 2 with output",
+    async () => {
+      const mockRunCmd = async () => ({
+        success: false,
+        code: 2,
+        stdout: "a.go\n",
+        stderr: "rg: locked: Permission denied (os error 13)\n",
+      });
+      const res = await findFiles(
+        { type: "file" },
+        { runCmd: mockRunCmd, searchBinary: "rg" },
+      );
+      assert.strictEqual(res.error, undefined);
+      assert.deepStrictEqual(res.files, ["a.go"]);
+      assert.deepStrictEqual(res.warnings, [
+        "rg: locked: Permission denied (os error 13)",
+      ]);
+
+      const empty = await findFiles(
+        { type: "file" },
+        {
+          runCmd: async () => ({
+            success: false,
+            code: 2,
+            stdout: "",
+            stderr: "rg: boom",
+          }),
+          searchBinary: "rg",
+        },
+      );
+      assert.strictEqual(empty.error, "rg: boom");
+    },
+  );
+
+  await t.test(
+    "getIgnoredDirectories sends NUL-separated paths on stdin",
+    async () => {
+      let captured;
+      const mockRunCmd = async (bin, args, opts) => {
+        captured = { args, opts };
+        return { success: true, code: 0, stdout: "build/\0", stderr: "" };
+      };
+      const res = await getIgnoredDirectories(["build", "src/"], "/repo", {
+        runCmd: mockRunCmd,
+      });
+      assert.ok(captured.args.includes("--stdin"));
+      assert.ok(captured.args.includes("-z"));
+      assert.ok(!captured.args.includes("build/"));
+      assert.strictEqual(captured.opts.input, "build/\0src/\0");
+      assert.deepStrictEqual([...res], ["build"]);
+    },
+  );
+
+  await t.test(
+    "getIgnoredDirectories handles a real repo, odd names, and huge path lists",
+    async () => {
+      const tmpDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), "check-ignore-test-"),
+      );
+      try {
+        const init = await runCommand("git", ["init", "-q"], { cwd: tmpDir });
+        assert.strictEqual(init.success, true, init.stderr);
+        await fs.writeFile(
+          path.join(tmpDir, ".gitignore"),
+          "build/\nweird name/\n",
+          "utf8",
+        );
+        for (const dir of ["build", "src", "weird name"]) {
+          await fs.mkdir(path.join(tmpDir, dir));
+        }
+        const ignored = await getIgnoredDirectories(
+          ["build", "src", "weird name"],
+          tmpDir,
+        );
+        assert.deepStrictEqual([...ignored].sort(), ["build", "weird name"]);
+
+        // Well past the macOS ARG_MAX (~1 MiB) if the paths were passed as arguments.
+        const many = Array.from(
+          { length: 20000 },
+          (_, i) => `dir-${i}-${"x".repeat(60)}`,
+        );
+        const fromMany = await getIgnoredDirectories(
+          [...many, "build"],
+          tmpDir,
+        );
+        assert.deepStrictEqual([...fromMany], ["build"]);
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
     },
   );
 });
@@ -1628,6 +1973,109 @@ test("codebase-search skill - grep.js", async (t) => {
       assert.ok(res.matches.some((m) => m.includes("grep.js")));
     },
   );
+
+  await t.test(
+    "parseGrepArgs treats arguments after a bare -- as positionals",
+    () => {
+      const opts = parseGrepArgs(["-i", "--", "-foo", "internal"]);
+      assert.strictEqual(opts.error, undefined);
+      assert.strictEqual(opts.pattern, "-foo");
+      assert.strictEqual(opts.searchPath, "internal");
+      assert.strictEqual(opts.ignoreCase, true);
+    },
+  );
+
+  await t.test(
+    "parseGrepArgs accepts dash-leading patterns via -e and --regexp=",
+    () => {
+      const short = parseGrepArgs(["-e", "--flag", "internal"]);
+      assert.strictEqual(short.error, undefined);
+      assert.strictEqual(short.pattern, "--flag");
+      assert.strictEqual(short.searchPath, "internal");
+
+      const long = parseGrepArgs(["--regexp=-x"]);
+      assert.strictEqual(long.error, undefined);
+      assert.strictEqual(long.pattern, "-x");
+    },
+  );
+
+  await t.test(
+    "parseGrepArgs does not treat an -e value of --json as the flag",
+    () => {
+      const opts = parseGrepArgs(["-e", "--json"]);
+      assert.strictEqual(opts.pattern, "--json");
+      assert.strictEqual(opts.json, false);
+    },
+  );
+
+  await t.test("parseGrepArgs rejects a second -e pattern", () => {
+    const opts = parseGrepArgs(["-e", "a", "-e", "b"]);
+    assert.ok(opts.error);
+  });
+
+  await t.test("parseGrepArgs rejects extra positional arguments", () => {
+    const opts = parseGrepArgs(["pattern", "dir", "extra"]);
+    assert.strictEqual(opts.error, "Unexpected argument: 'extra'");
+
+    const withE = parseGrepArgs(["-e", "pattern", "dir", "extra"]);
+    assert.strictEqual(withE.error, "Unexpected argument: 'extra'");
+  });
+
+  await t.test(
+    "collapseSeparators drops leading, trailing, and repeated separators",
+    () => {
+      assert.deepStrictEqual(
+        collapseSeparators(["--", "a", "--", "--", "b", "--"]),
+        ["a", "--", "b"],
+      );
+      assert.deepStrictEqual(collapseSeparators(["--", "--"]), []);
+      assert.deepStrictEqual(collapseSeparators(["a", "b"]), ["a", "b"]);
+    },
+  );
+
+  await t.test("stripDotSlash removes only a leading ./", () => {
+    assert.strictEqual(stripDotSlash("./file.go:1:x"), "file.go:1:x");
+    assert.strictEqual(stripDotSlash("dir/./file.go:1:x"), "dir/./file.go:1:x");
+  });
+
+  await t.test(
+    "grepContent strips ./ prefixes rg adds when searching the repo root",
+    async () => {
+      const mockRunCmd = async () => ({
+        success: true,
+        code: 0,
+        stdout: "./file.go:3:hit\n",
+        stderr: "",
+      });
+      const res = await grepContent(
+        { pattern: "hit", json: true },
+        { runCmd: mockRunCmd, searchBinary: "rg", fsAccess: async () => true },
+      );
+      assert.strictEqual(res.matches.length, 1);
+      assert.strictEqual(res.matches[0].file, "file.go");
+    },
+  );
+
+  await t.test(
+    "grepContent keeps results and reports warnings when rg exits 2 with output",
+    async () => {
+      const mockRunCmd = async () => ({
+        success: false,
+        code: 2,
+        stdout: "file.go:1:hit\n",
+        stderr: "rg: secret.txt: Permission denied (os error 13)\n",
+      });
+      const res = await grepContent(
+        { pattern: "hit", json: true },
+        { runCmd: mockRunCmd, searchBinary: "rg", fsAccess: async () => true },
+      );
+      assert.strictEqual(res.error, undefined);
+      assert.strictEqual(res.total, 1);
+      assert.deepStrictEqual(res.warnings, [
+        "rg: secret.txt: Permission denied (os error 13)",
+      ]);
+    },
+  );
 });
 
 test("codebase-search skill - extract-text.js", async (t) => {
@@ -1753,6 +2201,47 @@ test("codebase-search skill - extract-text.js", async (t) => {
       assert.ok(
         opts.error && opts.error.includes("cannot be less than start-line"),
       );
+    },
+  );
+
+  await t.test(
+    "parseExtractArgs rejects extra positionals and honors --",
+    () => {
+      assert.strictEqual(
+        parseExtractArgs(["a.txt", "b.txt"]).error,
+        "Unexpected argument: 'b.txt'",
+      );
+
+      const dashed = parseExtractArgs(["--", "-notes.txt"]);
+      assert.strictEqual(dashed.error, undefined);
+      assert.strictEqual(dashed.filePath, "-notes.txt");
+    },
+  );
+
+  await t.test(
+    "extractText does not count a trailing newline as an extra line",
+    async () => {
+      const res = await extractText(
+        ".gemini/system.md",
+        {},
+        { preprocBinary: null, fsRead: async () => "one\ntwo\n" },
+      );
+      assert.strictEqual(res.totalLines, 2);
+      assert.deepStrictEqual(res.lines, ["one", "two"]);
+
+      const blankLine = await extractText(
+        ".gemini/system.md",
+        {},
+        { preprocBinary: null, fsRead: async () => "\n" },
+      );
+      assert.strictEqual(blankLine.totalLines, 1);
+
+      const noNewline = await extractText(
+        ".gemini/system.md",
+        {},
+        { preprocBinary: null, fsRead: async () => "one" },
+      );
+      assert.strictEqual(noNewline.totalLines, 1);
     },
   );
 
@@ -1928,7 +2417,7 @@ test("codebase-search skill - extract-text.js", async (t) => {
         { maxBytes: 250 },
         { fsRead: mockFsRead, preprocBinary: null },
       );
-      assert.strictEqual(res.totalLines, 4);
+      assert.strictEqual(res.totalLines, 3);
       assert.strictEqual(res.lines.length, 1);
       assert.strictEqual(res.truncated, true);
     },

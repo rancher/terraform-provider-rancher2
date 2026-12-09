@@ -54,6 +54,49 @@ export async function fileExists(targetPath) {
 }
 
 /**
+ * Reports whether a path relative to the repository root points outside it. Names that merely
+ * begin with '..' (for example '..cache') stay inside the root.
+ * @param {string} rel - Result of path.relative(root, target)
+ * @returns {boolean}
+ */
+export function escapesRoot(rel) {
+  return (
+    rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)
+  );
+}
+
+/**
+ * Strips the `./` prefix rg adds to every output path when the search path is `.`.
+ * @param {string} line
+ * @returns {string}
+ */
+export function stripDotSlash(line) {
+  return line.startsWith("./") ? line.slice(2) : line;
+}
+
+/**
+ * Splits rg/rga stderr into trimmed, non-empty warning lines.
+ * @param {string} stderr
+ * @returns {Array<string>}
+ */
+export function stderrWarnings(stderr) {
+  return (stderr || "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Prints search warnings (e.g. unreadable files reported by rg) to stderr.
+ * @param {Array<string>} [warnings]
+ */
+export function printWarnings(warnings) {
+  for (const w of warnings || []) {
+    console.error(`⚠️ Warning: ${w}`);
+  }
+}
+
+/**
  * Validates that a target path resides strictly within the repository root and resolves symlinks securely.
  * @param {string} targetPath - Path to validate
  * @param {string} [repoRoot] - Repository root
@@ -66,7 +109,7 @@ export async function validateRepoPath(targetPath, repoRoot = null) {
     : path.resolve(root, targetPath);
 
   const relativeFromRoot = path.relative(root, fullPath);
-  if (relativeFromRoot.startsWith("..") || path.isAbsolute(relativeFromRoot)) {
+  if (escapesRoot(relativeFromRoot)) {
     return {
       valid: false,
       fullPath,
@@ -104,7 +147,7 @@ export async function validateRepoPath(targetPath, repoRoot = null) {
 
   if (nearestExisting) {
     const realRel = path.relative(realRoot, nearestExisting);
-    if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    if (escapesRoot(realRel)) {
       return {
         valid: false,
         fullPath,
@@ -296,12 +339,13 @@ export async function resolveSearchBinary(preferRga = true) {
  * @param {string} [options.cwd] - Working directory
  * @param {'inherit'|'pipe'} [options.stdio='pipe'] - Child process stdio configuration
  * @param {object} [options.env] - Additional environment variables
+ * @param {string} [options.input] - Data written to the child's stdin, which is then closed (stdio 'pipe' only)
  * @returns {Promise<{success: boolean, code: number, stdout: string, stderr: string}>}
  */
 export function runCommand(
   command,
   args = [],
-  { cwd, stdio = "pipe", env = {} } = {},
+  { cwd, stdio = "pipe", env = {}, input } = {},
 ) {
   return new Promise((resolve) => {
     let child;
@@ -328,6 +372,12 @@ export function runCommand(
 
     const stdoutChunks = [];
     const stderrChunks = [];
+
+    if (input !== undefined && child.stdin) {
+      // A child that exits before reading all input raises EPIPE; its exit status is reported instead.
+      child.stdin.on("error", () => {});
+      child.stdin.end(input);
+    }
 
     if (child.stdout) {
       child.stdout.on("data", (data) => {

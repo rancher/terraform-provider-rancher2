@@ -13,10 +13,12 @@ Options:
       --review-loop             Shortcut for use case 6 (default)
       --pr-comments             Shortcut for use case 5
   -t, --task, --objective <str> Task objective for use cases 1-4
-  -y, --yes                     Auto-approve active plan (default: true)
+  -y, --yes                     Accepted for compatibility; the active plan is always auto-approved
       --no-commit               Do not commit changes after review (default: true)
       --auto-commit             Automatically commit changes if review passes
   -h, --help                    Show this help message
+
+Positional arguments are rejected; select the use case with -u.
 
 Examples:
   node .gemini/skills/code-validation/scripts/review.js
@@ -97,6 +99,7 @@ export function parseReviewArgs(rawArgs = []) {
     }
 
     if (arg === "-y" || arg === "--yes") {
+      // No-op kept so existing invocations keep working: non-interactive review always approves the plan.
       options.approvePlan = true;
       continue;
     }
@@ -126,6 +129,9 @@ export function parseReviewArgs(rawArgs = []) {
       options.error = `Unknown option: ${arg}`;
       return options;
     }
+
+    options.error = `Unexpected argument: '${arg}'`;
+    return options;
   }
 
   if (!options.autoCommit) {

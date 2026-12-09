@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Last-resort product roots used only when a repository has neither a
@@ -9,6 +9,14 @@ import { fileURLToPath } from "node:url";
  * detectable Go source directories.
  */
 export const DEFAULT_PRODUCT_ROOTS = ["internal/"];
+
+/**
+ * File name suffixes that mark test files. A product-root file whose name ends with one
+ * of these is a test change, not a product change, so it cannot justify `feat`/`fix`.
+ * Override with `project.testFileSuffixes` in `.gemini/settings.json` (an empty array
+ * disables the exclusion).
+ */
+export const DEFAULT_TEST_FILE_SUFFIXES = ["_test.go"];
 
 /**
  * Top-level directories that hold Go code but are never product code.
@@ -131,37 +139,73 @@ export function readConfiguredProductRoots(repoRoot) {
 }
 
 /**
- * Resolves product roots for a repository: configured `project.productPaths`
- * first, then layout detection, then DEFAULT_PRODUCT_ROOTS.
+ * Reads `project.testFileSuffixes` from `<repoRoot>/.gemini/settings.json`.
  * @param {string} repoRoot
- * @returns {{roots: Array<string>, source: 'settings'|'detected'|'default'}}
+ * @returns {Array<string>} Configured suffixes, or DEFAULT_TEST_FILE_SUFFIXES when unset/invalid
  */
-export function resolveProductRoots(repoRoot) {
-  const configured = readConfiguredProductRoots(repoRoot);
-  if (configured) {
-    return { roots: configured, source: "settings" };
+export function readTestFileSuffixes(repoRoot) {
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, ".gemini", "settings.json"), "utf8"),
+    );
+    const suffixes = parsed?.project?.testFileSuffixes;
+    if (
+      Array.isArray(suffixes) &&
+      suffixes.every((s) => typeof s === "string" && s.trim())
+    ) {
+      return suffixes;
+    }
+  } catch {
+    // Missing or unparseable settings fall through to the default.
   }
-  const detected = detectProductRoots(repoRoot);
-  if (detected.length > 0) {
-    return { roots: detected, source: "detected" };
-  }
-  return { roots: [...DEFAULT_PRODUCT_ROOTS], source: "default" };
+  return [...DEFAULT_TEST_FILE_SUFFIXES];
 }
 
 /**
- * Checks whether a relative file path belongs to product code.
+ * Resolves product roots for a repository: configured `project.productPaths`
+ * first, then layout detection, then DEFAULT_PRODUCT_ROOTS. Also returns the
+ * test file suffixes that `fileAffectsProduct` excludes.
+ * @param {string} repoRoot
+ * @returns {{roots: Array<string>, source: 'settings'|'detected'|'default', testFileSuffixes: Array<string>}}
+ */
+export function resolveProductRoots(repoRoot) {
+  const testFileSuffixes = readTestFileSuffixes(repoRoot);
+  const configured = readConfiguredProductRoots(repoRoot);
+  if (configured) {
+    return { roots: configured, source: "settings", testFileSuffixes };
+  }
+  const detected = detectProductRoots(repoRoot);
+  if (detected.length > 0) {
+    return { roots: detected, source: "detected", testFileSuffixes };
+  }
+  return {
+    roots: [...DEFAULT_PRODUCT_ROOTS],
+    source: "default",
+    testFileSuffixes,
+  };
+}
+
+/**
+ * Checks whether a relative file path belongs to product code. Test files (names ending
+ * with one of `testFileSuffixes`) never count as product code, even inside a product root.
  * @param {string} filePath - Path to evaluate
  * @param {Array<string>} [productRoots] - Product directory roots
+ * @param {object} [options]
+ * @param {Array<string>} [options.testFileSuffixes] - Test file suffixes to exclude
  * @returns {boolean}
  */
 export function fileAffectsProduct(
   filePath,
   productRoots = DEFAULT_PRODUCT_ROOTS,
+  { testFileSuffixes = DEFAULT_TEST_FILE_SUFFIXES } = {},
 ) {
   if (!filePath) {
     return false;
   }
   const normalized = filePath.replace(/^[./]+/, "");
+  if (testFileSuffixes.some((suffix) => normalized.endsWith(suffix))) {
+    return false;
+  }
   for (const root of productRoots) {
     const cleanRoot = root.replace(/^[./]+/, "");
     const dirRoot = cleanRoot.endsWith("/") ? cleanRoot : `${cleanRoot}/`;
@@ -190,6 +234,9 @@ Resolution order:
      docs, tooling, and vendored code), plus root-level .go files
   3. ${JSON.stringify(DEFAULT_PRODUCT_ROOTS)}
 
+Test files (default suffixes ${JSON.stringify(DEFAULT_TEST_FILE_SUFFIXES)}, override with
+project.testFileSuffixes) never count as product files, even inside a product root.
+
 Arguments:
   repo_root                    Repository root (default: current directory)
 
@@ -198,26 +245,7 @@ Options:
 `);
 }
 
-/**
- * Reports whether this module is the process entry point, resolving symlinks
- * (e.g. `.agents/skills -> ../.gemini/skills`) on both sides.
- * @returns {boolean}
- */
-function isMain() {
-  if (!process.argv[1]) {
-    return false;
-  }
-  try {
-    return (
-      fs.realpathSync(path.resolve(process.argv[1])) ===
-      fs.realpathSync(fileURLToPath(import.meta.url))
-    );
-  } catch {
-    return false;
-  }
-}
-
-if (isMain()) {
+if (isMainModule(import.meta.url)) {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help")) {
     printHelp();

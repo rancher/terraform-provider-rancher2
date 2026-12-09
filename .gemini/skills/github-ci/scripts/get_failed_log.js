@@ -2,10 +2,14 @@
 import { getCurrentBranch, getOctokit, getRepoDetails } from "./auth.js";
 import { findFailedRuns } from "./find_failed_runs.js";
 import {
+  DEFAULT_FAILURE_PATTERN,
   FAILED_JOB_CONCLUSIONS,
   fetchJobLog,
   isFailedJob,
   isMainModule,
+  parseRunId,
+  requireEqualsValue,
+  requireOptionValue,
   requirePositiveInt,
 } from "./utils.js";
 
@@ -29,10 +33,15 @@ export function stripAnsi(str) {
  * @param {import('octokit').Octokit} params.octokit
  * @param {string} params.owner
  * @param {string} params.repo
- * @param {number} params.runId
- * @returns {Promise<{run: object, failedJobs: Array<{job: object, errorLines: Array<string>}>}>}
+ * @param {number|string} params.runId
+ * @returns {Promise<{run: object, failedJobs: Array<{job: object, errorLines: Array<string>,
+ *   tailLines: Array<string>, logsUnavailable: boolean}>}>}
  */
-export async function getFailedLog({ octokit, owner, repo, runId }) {
+export async function getFailedLog({ octokit, owner, repo, runId: rawRunId }) {
+  const runId = parseRunId(rawRunId);
+  if (runId === null) {
+    throw new Error(`Invalid workflow run ID: '${rawRunId}'`);
+  }
   const { data: run } = await octokit.rest.actions.getWorkflowRun({
     owner,
     repo,
@@ -56,15 +65,27 @@ export async function getFailedLog({ octokit, owner, repo, runId }) {
     ).data.jobs || [];
 
   const failedJobs = [];
-  const failureRegex =
-    /\b(error|failed|failure|fatal|panic|exit code [1-9]|exit status [1-9]|undefined|cannot find|timed out)\b|##\[error\]/i;
+  const failureRegex = DEFAULT_FAILURE_PATTERN;
 
   for (const job of jobs) {
     if (isFailedJob(job)) {
       // fetchJobLog returns null only for unavailable logs (404/410); auth and
       // other errors propagate instead of producing an empty "analysis".
-      const logText =
-        (await fetchJobLog({ octokit, owner, repo, jobId: job.id })) ?? "";
+      const logText = await fetchJobLog({
+        octokit,
+        owner,
+        repo,
+        jobId: job.id,
+      });
+      if (logText === null) {
+        failedJobs.push({
+          job,
+          errorLines: [],
+          tailLines: [],
+          logsUnavailable: true,
+        });
+        continue;
+      }
 
       const lines = logText.split("\n");
       const errorLines = lines
@@ -81,6 +102,7 @@ export async function getFailedLog({ octokit, owner, repo, runId }) {
         job,
         errorLines,
         tailLines,
+        logsUnavailable: false,
       });
     }
   }
@@ -95,24 +117,25 @@ export async function getFailedLog({ octokit, owner, repo, runId }) {
  * - [-r run_id] or [--run run_id] or [--run-id run_id] or [flag=val]
  * - [-b branch] or [--branch branch] or [flag=val]
  * - [branch] (e.g. 'main', 'current', 'all')
+ * Options require a value, and unknown flags or extra positional arguments are rejected.
  * @param {Array<string>} [args]
  * @returns {{runId: number|null, targetBranch?: string}}
  */
 export function parseFailedLogArgs(args = []) {
   let runId = null;
   let targetBranch = undefined;
+  let positionalBranch = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if ((a === "-b" || a === "--branch") && i + 1 < args.length) {
-      targetBranch = args[++i];
+    if (a === "-b" || a === "--branch") {
+      targetBranch = requireOptionValue(args, i++);
     } else if (a.startsWith("-b=") || a.startsWith("--branch=")) {
-      targetBranch = a.slice(a.indexOf("=") + 1);
-    } else if (
-      (a === "-r" || a === "--run" || a === "--run-id") &&
-      i + 1 < args.length
-    ) {
-      runId = requirePositiveInt(a, args[++i], { allowHash: true });
+      targetBranch = requireEqualsValue(a);
+    } else if (a === "-r" || a === "--run" || a === "--run-id") {
+      runId = requirePositiveInt(a, requireOptionValue(args, i++), {
+        allowHash: true,
+      });
     } else if (
       a.startsWith("-r=") ||
       a.startsWith("--run=") ||
@@ -122,10 +145,18 @@ export function parseFailedLogArgs(args = []) {
       runId = requirePositiveInt(a.slice(0, eq), a.slice(eq + 1), {
         allowHash: true,
       });
+    } else if (a.startsWith("-")) {
+      throw new Error(`Unknown option: ${a}`);
     } else if (/^#?\d+$/.test(a)) {
       runId = requirePositiveInt("run_id", a, { allowHash: true });
-    } else if (a !== "current" && !a.startsWith("-")) {
-      targetBranch = a;
+    } else {
+      if (positionalBranch) {
+        throw new Error(`Unexpected argument: ${a}`);
+      }
+      positionalBranch = true;
+      if (a !== "current") {
+        targetBranch = a;
+      }
     }
   }
 
@@ -234,7 +265,11 @@ async function main() {
           `   Failed Step: ${step.name} (Step #${step.number}, conclusion: ${step.conclusion})`,
         );
       }
-      if (item.errorLines.length === 0) {
+      if (item.logsUnavailable) {
+        console.log(
+          "   (Logs could not be retrieved from GitHub: expired or not yet generated)",
+        );
+      } else if (item.errorLines.length === 0) {
         if (item.tailLines && item.tailLines.length > 0) {
           console.log("   Recent job output lines before exit:");
           for (const line of item.tailLines) {

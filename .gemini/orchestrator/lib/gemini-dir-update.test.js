@@ -1,13 +1,16 @@
 import assert from "node:assert";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import {
   cleanObsoleteFiles,
   copyGeminiDir,
   ensureGitIgnore,
   ensureMakefileTargets,
+  collectMakeTargets,
   ensurePlansDir,
   ensureRootWrapper,
   formatGeminiFiles,
@@ -17,6 +20,9 @@ import {
   parseProductRootsLiteral,
   pathExists,
   pruneStaleEntries,
+  pruneTypeConflicts,
+  readPlatformManifest,
+  PLATFORM_MANIFEST,
   removeNestedGeminiDir,
   reportIgnoredInstalledFiles,
   resolveSourceGemini,
@@ -30,6 +36,8 @@ import {
   syncAgentsDir,
   updateGemini,
 } from "../gemini-dir-update.js";
+
+const execFileAsync = promisify(execFile);
 
 test("gemini-dir-update unit tests", async (t) => {
   const tmpBase = await fs.mkdtemp(
@@ -209,41 +217,87 @@ test("gemini-dir-update unit tests", async (t) => {
   );
 
   await t.test(
-    "resolveTargetRoot: defaults to INIT_CWD or host root when inside .gemini",
+    "resolveTargetRoot: uses INIT_CWD only under npm run update and strips .gemini",
     async () => {
       const hostDir = path.join(tmpBase, "host-repo");
       const geminiDir = path.join(hostDir, ".gemini");
       await fs.mkdir(geminiDir, { recursive: true });
+      await execFileAsync("git", ["init", "-q", hostDir]);
+      const expectedHost = await fs.realpath(hostDir);
+      const otherDir = path.join(tmpBase, "unrelated-dir");
+      await fs.mkdir(otherDir, { recursive: true });
 
-      // When INIT_CWD is set
-      const origInitCwd = process.env.INIT_CWD;
-      try {
-        process.env.INIT_CWD = hostDir;
-        const resInit = await resolveTargetRoot();
-        assert.strictEqual(resInit, hostDir);
-      } finally {
-        if (origInitCwd !== undefined) {
-          process.env.INIT_CWD = origInitCwd;
-        } else {
-          delete process.env.INIT_CWD;
-        }
-      }
+      // INIT_CWD is honored under the npm update script, including when it points at .gemini
+      const resInit = await resolveTargetRoot("", {
+        env: { npm_lifecycle_event: "update", INIT_CWD: geminiDir },
+        cwd: otherDir,
+      });
+      assert.strictEqual(await fs.realpath(resInit), expectedHost);
 
-      // When cwd is inside .gemini without INIT_CWD (npm sets INIT_CWD, so clear it here)
-      const origCwd = process.cwd();
-      const savedInitCwd = process.env.INIT_CWD;
-      try {
-        delete process.env.INIT_CWD;
-        process.chdir(geminiDir);
-        const resGemini = await resolveTargetRoot();
-        const expectedHost = await fs.realpath(hostDir);
-        assert.strictEqual(await fs.realpath(resGemini), expectedHost);
-      } finally {
-        process.chdir(origCwd);
-        if (savedInitCwd !== undefined) {
-          process.env.INIT_CWD = savedInitCwd;
+      // cwd inside .gemini without the npm script resolves to the host repository
+      const resGemini = await resolveTargetRoot("", {
+        env: {},
+        cwd: geminiDir,
+      });
+      assert.strictEqual(await fs.realpath(resGemini), expectedHost);
+    },
+  );
+
+  await t.test(
+    "resolveTargetRoot: resolves a subdirectory to the Git top-level",
+    async () => {
+      const repoDir = path.join(tmpBase, "subdir-repo");
+      const subDir = path.join(repoDir, "sub", "dir");
+      await fs.mkdir(subDir, { recursive: true });
+      await execFileAsync("git", ["init", "-q", repoDir]);
+
+      const res = await resolveTargetRoot("", { env: {}, cwd: subDir });
+      assert.strictEqual(await fs.realpath(res), await fs.realpath(repoDir));
+    },
+  );
+
+  await t.test(
+    "resolveTargetRoot: ignores a stale INIT_CWD outside npm run update",
+    async () => {
+      const repoDir = path.join(tmpBase, "stale-initcwd-repo");
+      await fs.mkdir(repoDir, { recursive: true });
+      await execFileAsync("git", ["init", "-q", repoDir]);
+      const otherDir = path.join(tmpBase, "stale-initcwd-other");
+      await fs.mkdir(otherDir, { recursive: true });
+      await execFileAsync("git", ["init", "-q", otherDir]);
+
+      for (const lifecycle of [undefined, "test"]) {
+        const env = { INIT_CWD: otherDir };
+        if (lifecycle) {
+          env.npm_lifecycle_event = lifecycle;
         }
+        const res = await resolveTargetRoot("", { env, cwd: repoDir });
+        assert.strictEqual(await fs.realpath(res), await fs.realpath(repoDir));
       }
+    },
+  );
+
+  await t.test(
+    "resolveTargetRoot: refuses a default target that is not a Git repository root",
+    async () => {
+      const plainDir = path.join(tmpBase, "not-a-repo");
+      await fs.mkdir(plainDir, { recursive: true });
+      const noGit = async () => {
+        throw new Error("fatal: not a git repository");
+      };
+
+      await assert.rejects(
+        () => resolveTargetRoot("", { env: {}, cwd: plainDir, runCmd: noGit }),
+        /is not a Git repository root.*--target/,
+      );
+
+      // An explicit --target is used as given even without .git
+      const res = await resolveTargetRoot(plainDir, {
+        env: {},
+        cwd: tmpBase,
+        runCmd: noGit,
+      });
+      assert.strictEqual(res, plainDir);
     },
   );
 
@@ -604,8 +658,47 @@ test("gemini-dir-update unit tests", async (t) => {
         path.join(targetGemini, "tmp", "scratch.txt"),
         "temp data\n",
       );
+      // Downstream-owned file that no previous sync installed
+      await fs.mkdir(path.join(targetGemini, "skills", "local-skill"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(targetGemini, "skills", "local-skill", "SKILL.md"),
+        "# Local\n",
+      );
+      await fs.writeFile(
+        path.join(targetGemini, PLATFORM_MANIFEST),
+        JSON.stringify({
+          files: [
+            "skills/active-skill/deleted.js",
+            "skills/old-skill/old.js",
+            "system.md",
+          ],
+        }),
+      );
 
-      await copyGeminiDir(sourceGemini, targetGemini, { log: () => {} });
+      const res = await copyGeminiDir(sourceGemini, targetGemini, {
+        log: () => {},
+      });
+      assert.deepStrictEqual(res.pruned.sort(), [
+        "skills/active-skill/deleted.js",
+        "skills/old-skill/old.js",
+      ]);
+      assert.deepStrictEqual(res.kept, ["skills/local-skill/SKILL.md"]);
+      assert.strictEqual(
+        await fs.readFile(
+          path.join(targetGemini, "skills", "local-skill", "SKILL.md"),
+          "utf8",
+        ),
+        "# Local\n",
+      );
+      const manifest = JSON.parse(
+        await fs.readFile(path.join(targetGemini, PLATFORM_MANIFEST), "utf8"),
+      );
+      assert.deepStrictEqual(manifest.files, [
+        "skills/active-skill/SKILL.md",
+        "system.md",
+      ]);
 
       // Verify active files updated/copied
       const activeSkill = await fs.readFile(
@@ -649,7 +742,7 @@ test("gemini-dir-update unit tests", async (t) => {
   );
 
   await t.test(
-    "pruneStaleEntries: rethrows non-ENOENT stat errors",
+    "pruneStaleEntries: rethrows non-ENOENT lstat errors",
     async () => {
       const sourceGemini = path.join(tmpBase, "prune-eacces-src");
       const targetGemini = path.join(tmpBase, "prune-eacces-dest");
@@ -657,15 +750,15 @@ test("gemini-dir-update unit tests", async (t) => {
       await fs.mkdir(targetGemini, { recursive: true });
       await fs.writeFile(path.join(targetGemini, "somefile.txt"), "hello\n");
 
-      const origStat = fs.stat;
+      const origLstat = fs.lstat;
       try {
-        fs.stat = async (p) => {
+        fs.lstat = async (p) => {
           if (p.includes("somefile.txt")) {
             const err = new Error("permission denied");
             err.code = "EACCES";
             throw err;
           }
-          return origStat(p);
+          return origLstat(p);
         };
 
         await assert.rejects(
@@ -677,7 +770,7 @@ test("gemini-dir-update unit tests", async (t) => {
           (err) => err.code === "EACCES",
         );
       } finally {
-        fs.stat = origStat;
+        fs.lstat = origLstat;
       }
     },
   );
@@ -728,6 +821,10 @@ test("gemini-dir-update unit tests", async (t) => {
         path.join(targetGemini, "skills", "stale-skill", "script.js"),
         'console.log("stale");\n',
       );
+      await fs.writeFile(
+        path.join(targetGemini, PLATFORM_MANIFEST),
+        JSON.stringify({ files: ["skills/stale-skill/script.js"] }),
+      );
 
       const origCp = fs.cp;
       try {
@@ -748,6 +845,155 @@ test("gemini-dir-update unit tests", async (t) => {
       } finally {
         fs.cp = origCp;
       }
+    },
+  );
+
+  await t.test(
+    "copyGeminiDir: keeps every target-only file when there is no previous manifest",
+    async () => {
+      const sourceGemini = path.join(tmpBase, "nomanifest-src");
+      const targetGemini = path.join(tmpBase, "nomanifest-dest", ".gemini");
+      await fs.mkdir(sourceGemini, { recursive: true });
+      await fs.writeFile(path.join(sourceGemini, "system.md"), "# System\n");
+      await fs.mkdir(path.join(targetGemini, "skills", "downstream"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(targetGemini, "skills", "downstream", "constants.js"),
+        "export {};\n",
+      );
+      const logs = [];
+
+      const res = await copyGeminiDir(sourceGemini, targetGemini, {
+        log: (m) => logs.push(m),
+      });
+
+      assert.deepStrictEqual(res.pruned, []);
+      assert.deepStrictEqual(res.kept, ["skills/downstream/constants.js"]);
+      assert.strictEqual(
+        await pathExists(
+          path.join(targetGemini, "skills", "downstream", "constants.js"),
+        ),
+        true,
+      );
+      assert.ok(
+        logs.some(
+          (m) =>
+            m.includes("Keeping target-only entry") &&
+            m.includes("constants.js"),
+        ),
+      );
+      assert.ok(logs.some((m) => m.includes(`No ${PLATFORM_MANIFEST}`)));
+      const manifest = JSON.parse(
+        await fs.readFile(path.join(targetGemini, PLATFORM_MANIFEST), "utf8"),
+      );
+      assert.deepStrictEqual(manifest.files, ["system.md"]);
+    },
+  );
+
+  await t.test(
+    "copyGeminiDir: replaces a target directory with a source file and the reverse",
+    async () => {
+      const sourceGemini = path.join(tmpBase, "typeswap-src");
+      const targetGemini = path.join(tmpBase, "typeswap-dest", ".gemini");
+      // Source: lib is now a file, config is now a directory
+      await fs.mkdir(path.join(sourceGemini, "config"), { recursive: true });
+      await fs.writeFile(path.join(sourceGemini, "lib"), "file now\n");
+      await fs.writeFile(path.join(sourceGemini, "config", "a.json"), "{}\n");
+      // Target: lib is a directory, config is a file
+      await fs.mkdir(path.join(targetGemini, "lib"), { recursive: true });
+      await fs.writeFile(path.join(targetGemini, "lib", "old.js"), "old\n");
+      await fs.writeFile(path.join(targetGemini, "config"), "file before\n");
+
+      const res = await copyGeminiDir(sourceGemini, targetGemini, {
+        log: () => {},
+      });
+
+      assert.deepStrictEqual(res.typeConflicts.sort(), ["config", "lib"]);
+      assert.strictEqual(
+        await fs.readFile(path.join(targetGemini, "lib"), "utf8"),
+        "file now\n",
+      );
+      assert.strictEqual(
+        await fs.readFile(path.join(targetGemini, "config", "a.json"), "utf8"),
+        "{}\n",
+      );
+    },
+  );
+
+  await t.test(
+    "copyGeminiDir: dry run reports type conflicts and stale entries without changes",
+    async () => {
+      const sourceGemini = path.join(tmpBase, "dryrun-src");
+      const targetGemini = path.join(tmpBase, "dryrun-dest", ".gemini");
+      await fs.mkdir(sourceGemini, { recursive: true });
+      await fs.writeFile(path.join(sourceGemini, "lib"), "file\n");
+      await fs.mkdir(path.join(targetGemini, "lib"), { recursive: true });
+      await fs.writeFile(path.join(targetGemini, "lib", "x.js"), "x\n");
+      await fs.writeFile(path.join(targetGemini, "stale.js"), "stale\n");
+      await fs.writeFile(
+        path.join(targetGemini, PLATFORM_MANIFEST),
+        JSON.stringify({ files: ["stale.js"] }),
+      );
+
+      const res = await copyGeminiDir(sourceGemini, targetGemini, {
+        dryRun: true,
+        log: () => {},
+      });
+
+      assert.deepStrictEqual(res.typeConflicts, ["lib"]);
+      assert.deepStrictEqual(res.pruned, ["stale.js"]);
+      assert.strictEqual(
+        await pathExists(path.join(targetGemini, "lib", "x.js")),
+        true,
+      );
+      assert.strictEqual(
+        await pathExists(path.join(targetGemini, "stale.js")),
+        true,
+      );
+    },
+  );
+
+  await t.test(
+    "readPlatformManifest: treats a malformed manifest as absent",
+    async () => {
+      const targetGemini = path.join(tmpBase, "bad-manifest", ".gemini");
+      await fs.mkdir(targetGemini, { recursive: true });
+      await fs.writeFile(
+        path.join(targetGemini, PLATFORM_MANIFEST),
+        "{not json",
+      );
+      const logs = [];
+      assert.strictEqual(
+        await readPlatformManifest(targetGemini, { log: (m) => logs.push(m) }),
+        null,
+      );
+      assert.ok(logs.some((m) => m.includes("malformed")));
+      assert.strictEqual(
+        await readPlatformManifest(path.join(tmpBase, "no-such-gemini")),
+        null,
+      );
+    },
+  );
+
+  await t.test(
+    "pruneTypeConflicts: leaves matching types and local entries alone",
+    async () => {
+      const sourceGemini = path.join(tmpBase, "tc-src");
+      const targetGemini = path.join(tmpBase, "tc-dest");
+      await fs.mkdir(path.join(sourceGemini, "skills"), { recursive: true });
+      await fs.writeFile(path.join(sourceGemini, "tmp"), "source tmp file\n");
+      await fs.mkdir(path.join(targetGemini, "skills"), { recursive: true });
+      await fs.mkdir(path.join(targetGemini, "tmp"), { recursive: true });
+
+      const removed = await pruneTypeConflicts(sourceGemini, targetGemini, {
+        log: () => {},
+      });
+      assert.deepStrictEqual(removed, []);
+      assert.strictEqual(
+        await pathExists(path.join(targetGemini, "tmp")),
+        true,
+      );
     },
   );
 
@@ -1802,6 +2048,48 @@ test("gemini-dir-update unit tests", async (t) => {
   );
 
   await t.test(
+    "ensureMakefileTargets: targets from included makefiles count as present",
+    async () => {
+      const target = path.join(tmpBase, "make-include");
+      await fs.mkdir(path.join(target, "mk"), { recursive: true });
+      const top =
+        "include mk/lint.mk\n-include mk/missing.mk $(EXTRA).mk\nbuild:\n\tgo build\n";
+      await fs.writeFile(path.join(target, "GNUmakefile"), top);
+      await fs.writeFile(
+        path.join(target, "mk", "lint.mk"),
+        "sinclude mk/test.mk\nlint fmt:\n\ttrue\n",
+      );
+      // Cycle back to lint.mk must not loop
+      await fs.writeFile(
+        path.join(target, "mk", "test.mk"),
+        "include mk/lint.mk\ntest unit:\n\tgo test\n",
+      );
+
+      const res = await ensureMakefileTargets(target, { log: () => {} });
+      assert.deepStrictEqual(res.addedTargets, ["acc"]);
+      const content = await fs.readFile(
+        path.join(target, "GNUmakefile"),
+        "utf8",
+      );
+      assert.doesNotMatch(content, /make lint target not configured/);
+    },
+  );
+
+  await t.test(
+    "collectMakeTargets: skips variable and wildcard includes",
+    async () => {
+      const target = path.join(tmpBase, "make-collect");
+      await fs.mkdir(target, { recursive: true });
+      await fs.writeFile(path.join(target, "a.mk"), "from-a:\n\ttrue\n");
+      const targets = await collectMakeTargets(
+        "include $(DIR)/x.mk *.mk a.mk # comment\nroot:\n",
+        target,
+      );
+      assert.deepStrictEqual([...targets].sort(), ["from-a", "root"]);
+    },
+  );
+
+  await t.test(
     "syncAgentsDir: mirrors platform links, relinks stale ones, prunes, never clobbers",
     async () => {
       const { gemini } = await makeSourceRepo("agents-source");
@@ -2093,6 +2381,9 @@ test("gemini-dir-update unit tests", async (t) => {
       );
       assert.deepStrictEqual(summary.ignoredInstalledFiles, []);
       assert.strictEqual(summary.targetEslintRan, false);
+      assert.deepStrictEqual(summary.prunedEntries, []);
+      assert.deepStrictEqual(summary.typeConflictsRemoved, []);
+      assert.ok(Array.isArray(summary.keptUnmanagedEntries));
     },
   );
 

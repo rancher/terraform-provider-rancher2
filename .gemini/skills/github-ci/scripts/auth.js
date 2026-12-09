@@ -127,38 +127,106 @@ export async function getOctokit(tokenOverride) {
 }
 
 /**
- * Resolves the owner and repo for the current workspace.
+ * Parses an `owner/repo` string. A trailing `.git` is stripped first so dotted
+ * repository names such as `owner/foo.js` are preserved.
+ * @param {string} value
+ * @returns {{owner: string, repo: string}|null}
+ */
+export function parseRepoSpec(value) {
+  if (!value || typeof value !== "string") {
+    return null;
+  }
+  const match = value
+    .trim()
+    .replace(/\.git$/, "")
+    .match(/^([^/\s]+)\/([^/\s]+)$/);
+  return match ? { owner: match[1], repo: match[2] } : null;
+}
+
+/**
+ * Resolves owner and repo from the directory path convention (e.g. /go/src/github.com/<owner>/<repo>).
+ * @returns {Promise<{owner: string, repo: string}|null>}
+ */
+export async function getRepoFromDirectory() {
+  let cwdPath = process.cwd();
+  try {
+    const { stdout } = await sys.execFileAsync("git", [
+      "rev-parse",
+      "--show-toplevel",
+    ]);
+    if (stdout && stdout.trim()) {
+      cwdPath = stdout.trim();
+    }
+  } catch {
+    // Fall back to process.cwd()
+  }
+
+  const match = cwdPath.match(/(?:^|\/)github\.com\/([^/]+)\/([^/]+)/);
+  if (match && match[1] && match[2]) {
+    return {
+      owner: match[1],
+      repo: match[2].replace(/\.git$/, ""),
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolves the owner and repo from a named git remote. A trailing `.git` is
+ * stripped before matching so dotted repository names are preserved.
+ * @param {string} remote
+ * @returns {Promise<{owner: string, repo: string}|null>}
+ */
+export async function getRepoFromRemote(remote) {
+  try {
+    const { stdout } = await sys.execFileAsync("git", [
+      "remote",
+      "get-url",
+      remote,
+    ]);
+    const url = stdout.trim().replace(/\.git$/, "");
+    const match = url.match(/[:/]([^/]+)\/([^/]+)$/);
+    if (match) {
+      return { owner: match[1], repo: match[2] };
+    }
+  } catch {
+    // Remote does not exist or git failed
+  }
+  return null;
+}
+
+/**
+ * Resolves the owner and repo for the current workspace. CI runs live on the
+ * upstream repository, so the personal fork (`origin`) is tried last.
  * Precedence:
  * 1. process.env.GH_REPO or process.env.GITHUB_REPOSITORY (e.g. 'owner/repo')
  * 2. Git remote 'upstream'
- * 3. Git remote 'origin'
+ * 3. Go workspace path convention (e.g. '.../github.com/<owner>/<repo>')
+ * 4. Git remote 'origin'
  * Throws an error if owner and repo cannot be determined.
  * @returns {Promise<{owner: string, repo: string}>}
  */
 export async function getRepoDetails() {
-  const envRepo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY;
-  if (envRepo && envRepo.includes("/")) {
-    const [owner, repo] = envRepo.trim().split("/");
-    if (owner && repo) {
-      return { owner, repo };
-    }
+  const envRepo = parseRepoSpec(
+    process.env.GH_REPO || process.env.GITHUB_REPOSITORY,
+  );
+  if (envRepo) {
+    return envRepo;
   }
 
-  for (const remote of ["upstream", "origin"]) {
-    try {
-      const { stdout } = await sys.execFileAsync("git", [
-        "remote",
-        "get-url",
-        remote,
-      ]);
-      const url = stdout.trim();
-      const match = url.match(/[:/]([^/]+)\/([^/.]+)(?:\.git)?$/);
-      if (match) {
-        return { owner: match[1], repo: match[2] };
-      }
-    } catch {
-      // Remote does not exist or git failed, try next
-    }
+  const upstream = await getRepoFromRemote("upstream");
+  if (upstream) {
+    return upstream;
+  }
+
+  const dirRepo = await getRepoFromDirectory();
+  if (dirRepo) {
+    return dirRepo;
+  }
+
+  const origin = await getRepoFromRemote("origin");
+  if (origin) {
+    return origin;
   }
 
   throw new Error(
@@ -194,7 +262,10 @@ Options:
   -h, --help                   Show this help message
 
 Environment Variables:
-  GH_REPO / GITHUB_REPOSITORY  Target repository in 'owner/repo' format (overrides git remote detection)
+  GH_REPO / GITHUB_REPOSITORY  Target repository in 'owner/repo' format (overrides detection)
+
+Repository detection order: GH_REPO / GITHUB_REPOSITORY, the 'upstream' remote, the
+Go workspace path (.../github.com/<owner>/<repo>), then the 'origin' remote.
   GITHUB_TOKEN / GH_TOKEN      GitHub authentication token (falls back to 'gh auth token')
 `);
 }

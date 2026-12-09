@@ -76,6 +76,9 @@ test("exercise-agents - parseExerciseModels", () => {
   );
   assert.deepStrictEqual(parseExerciseModels(" a , ,b "), ["a", "b"]);
   assert.deepStrictEqual(parseExerciseModels(" , "), DEFAULT_EXERCISE_MODELS);
+  assert.deepStrictEqual(parseExerciseModels(null), DEFAULT_EXERCISE_MODELS);
+  assert.deepStrictEqual(parseExerciseModels(""), DEFAULT_EXERCISE_MODELS);
+  assert.deepStrictEqual(parseExerciseModels("   "), DEFAULT_EXERCISE_MODELS);
 });
 
 test("exercise-agents - exerciseModel timeout and cleanup", async (t) => {
@@ -178,13 +181,26 @@ test("exercise-agents - exerciseModel timeout and cleanup", async (t) => {
     async () => {
       await closeSessionSafe(undefined);
       await closeSessionSafe({});
+      let failingCloseCalls = 0;
       await closeSessionSafe({
         close: async () => {
+          failingCloseCalls++;
           throw new Error("already closed");
         },
       });
+      assert.strictEqual(failingCloseCalls, 1);
     },
   );
+
+  await t.test("closeSessionSafe invokes close exactly once", async () => {
+    let calls = 0;
+    await closeSessionSafe({
+      close: async () => {
+        calls++;
+      },
+    });
+    assert.strictEqual(calls, 1);
+  });
 });
 
 test("exercise-agents - exit code", async (t) => {

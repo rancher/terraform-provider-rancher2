@@ -130,12 +130,12 @@ test("getGitDiff and affectsProductFiles", async (t) => {
   });
 });
 
-test("git-release repo-root, product detection, and commit safety", async (t) => {
+test("git-release repo-root, product detection, and message validation", async (t) => {
   const { execFileSync } = await import("node:child_process");
   const fs = await import("node:fs/promises");
   const os = await import("node:os");
   const path = await import("node:path");
-  const { PROTECTED_BRANCHES, listChangedFiles, stageAndCommit, sys } =
+  const { listChangedFiles, sys, validateMessage } =
     await import("./git-release.js");
 
   const gitEnv = {
@@ -168,10 +168,6 @@ test("git-release repo-root, product detection, and commit safety", async (t) =>
     runGit(dir, "commit", "-q", "--no-gpg-sign", "-m", "init");
     return dir;
   }
-
-  await t.test("PROTECTED_BRANCHES covers main and master", () => {
-    assert.deepStrictEqual(PROTECTED_BRANCHES, ["main", "master"]);
-  });
 
   await t.test(
     "affectsProductFiles detects untracked new product files (ls-files --others)",
@@ -234,57 +230,14 @@ test("git-release repo-root, product detection, and commit safety", async (t) =>
     },
   );
 
-  for (const branch of ["main", "master"]) {
-    await t.test(`stageAndCommit refuses to commit on ${branch}`, async () => {
-      const original = { ...sys };
-      const calls = [];
-      sys.getRepoRoot = async () => "/r";
-      sys.execFileAsync = async (cmd, args) => {
-        calls.push(args.join(" "));
-        return { stdout: args[0] === "rev-parse" ? `${branch}\n` : "" };
-      };
-      try {
-        await assert.rejects(
-          stageAndCommit("dev: x", ["a.txt"]),
-          new RegExp(`"${branch}" branch are not allowed`),
-        );
-        assert.ok(!calls.some((c) => c.startsWith("add")));
-      } finally {
-        Object.assign(sys, original);
-      }
-    });
-  }
-
-  await t.test(
-    "stageAndCommit validates the message before staging, leaving the index untouched",
-    async () => {
-      const dir = await makeRepo({ productPaths: ["internal/"] });
-      try {
-        await fs.appendFile(path.join(dir, "docs", "README.md"), "change\n");
-        // feat is not allowed for non-product changes.
-        await assert.rejects(
-          stageAndCommit("feat: add docs", ["docs/README.md"], {
-            repoRoot: dir,
-          }),
-          /Commit message validation failed/,
-        );
-        assert.strictEqual(
-          runGit(dir, "diff", "--cached", "--name-only").trim(),
-          "",
-        );
-      } finally {
-        await fs.rm(dir, { recursive: true, force: true });
-      }
-    },
-  );
-
   await t.test(
     "validateMessage checks the full message, including a BREAKING CHANGE footer",
     async () => {
-      const { validateMessage } = await import("./git-release.js");
       const dir = await makeRepo({ productPaths: ["internal/"] });
       try {
-        const opts = { repoRoot: dir, files: ["docs/README.md"] };
+        // Built-in checks only: no make, no speller.
+        const builtin = { lintCommitFn: null, checkSpellingFn: null };
+        const opts = { ...builtin, repoRoot: dir, files: ["docs/README.md"] };
         assert.strictEqual(
           (await validateMessage("dev: tweak docs", opts)).valid,
           true,
@@ -298,7 +251,7 @@ test("git-release repo-root, product detection, and commit safety", async (t) =>
           breaking.reason,
           /Non-product change \(outside product roots: 'internal\/'\)/,
         );
-        const product = { repoRoot: dir, files: ["internal/a.go"] };
+        const product = { ...builtin, repoRoot: dir, files: ["internal/a.go"] };
         assert.strictEqual(
           (await validateMessage("feat: x\n\nBREAKING CHANGE: y", product))
             .valid,
@@ -311,93 +264,93 @@ test("git-release repo-root, product detection, and commit safety", async (t) =>
   );
 
   await t.test(
-    "stageAndCommit allows feat for untracked new product files and uses -- for git add",
+    "validateMessage runs the lint-commit contract with the files and product impact",
     async () => {
-      const original = { ...sys };
-      const calls = [];
-      sys.getRepoRoot = async () => "/r";
-      sys.execFileAsync = async (cmd, args, opts) => {
-        calls.push({ args, cwd: opts?.cwd });
-        return { stdout: args[0] === "rev-parse" ? "feature\n" : "" };
-      };
+      const dir = await makeRepo({ productPaths: ["internal/"] });
       try {
-        const dir = await makeRepo({ productPaths: ["rancher2/"] });
-        try {
-          sys.getRepoRoot = async () => dir;
-          await stageAndCommit("feat: add resource", [
-            "rancher2/new.go",
-            "-weird-name",
-          ]);
-        } finally {
-          await fs.rm(dir, { recursive: true, force: true });
-        }
-        const add = calls.find((c) => c.args[0] === "add");
-        assert.deepStrictEqual(add.args, [
-          "add",
-          "--",
-          "rancher2/new.go",
-          "-weird-name",
-        ]);
-        assert.ok(calls.every((c) => c.cwd !== undefined));
-        assert.ok(calls.some((c) => c.args[0] === "commit"));
+        const calls = [];
+        const lintCommitFn = async (args) => {
+          calls.push(args);
+          return { status: "invalid", reason: "rejected by make lint-commit" };
+        };
+        const files = ["internal/a.go", "docs/README.md"];
+        const res = await validateMessage("dev: x", {
+          repoRoot: dir,
+          files,
+          lintCommitFn,
+        });
+        assert.deepStrictEqual(res, {
+          valid: false,
+          reason: "rejected by make lint-commit",
+        });
+        assert.strictEqual(calls.length, 1);
+        assert.deepStrictEqual(calls[0].files, files);
+        assert.strictEqual(calls[0].affectsProduct, true);
+        assert.strictEqual(calls[0].repoRoot, dir);
+        assert.strictEqual(calls[0].message, "dev: x");
       } finally {
-        Object.assign(sys, original);
+        await fs.rm(dir, { recursive: true, force: true });
       }
     },
   );
 
   await t.test(
-    "stageAndCommit passes explicit paths to git commit via a NUL pathspec file",
+    "validateMessage warns and falls back when make lint-commit is missing",
     async () => {
-      const original = { ...sys };
-      let commitArgs = null;
-      let pathspecContents = null;
-      let pathspecFile = null;
-      sys.execFileAsync = async (cmd, args) => {
-        if (args[0] === "commit") {
-          commitArgs = args;
-          const flag = args.find((a) => a.startsWith("--pathspec-from-file="));
-          pathspecFile = flag.slice("--pathspec-from-file=".length);
-          pathspecContents = await fs.readFile(pathspecFile, "utf8");
-        }
-        return { stdout: args[0] === "rev-parse" ? "feature\n" : "" };
-      };
+      const dir = await makeRepo({ productPaths: ["internal/"] });
       try {
-        const dir = await makeRepo({ productPaths: ["rancher2/"] });
-        try {
-          sys.getRepoRoot = async () => dir;
-          const files = [
-            "docs/a b.md",
-            "-weird-name",
-            ...Array.from({ length: 300 }, (_, i) => `docs/${i}.md`),
-          ];
-          await stageAndCommit("docs: update", files);
-          assert.deepStrictEqual(commitArgs.slice(0, 5), [
-            "commit",
-            "-s",
-            "-S",
-            "-m",
-            "docs: update",
-          ]);
-          assert.ok(commitArgs.includes("--pathspec-file-nul"));
-          assert.ok(
-            !commitArgs.includes("--"),
-            "paths must not be passed in argv",
-          );
-          assert.ok(!commitArgs.some((a) => files.includes(a)));
-          assert.deepStrictEqual(
-            pathspecContents.split("\0").slice(0, -1),
-            files,
-          );
-          await assert.rejects(
-            fs.access(pathspecFile),
-            "pathspec file is removed after the commit",
-          );
-        } finally {
-          await fs.rm(dir, { recursive: true, force: true });
-        }
+        const warnings = [];
+        const res = await validateMessage("feat: x", {
+          repoRoot: dir,
+          files: ["docs/README.md"],
+          lintCommitFn: async () => ({
+            status: "missing",
+            reason: "'make' is not installed",
+          }),
+          checkSpellingFn: null,
+          warn: (m) => warnings.push(m),
+        });
+        assert.strictEqual(res.valid, false);
+        assert.match(res.reason, /Non-product change/);
+        assert.strictEqual(warnings.length, 1);
+        assert.match(warnings[0], /make lint-commit is unavailable/);
       } finally {
-        Object.assign(sys, original);
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "test files under a product root do not count as product changes",
+    async () => {
+      const dir = await makeRepo({ productPaths: ["internal/"] });
+      try {
+        const opts = {
+          lintCommitFn: null,
+          checkSpellingFn: null,
+          repoRoot: dir,
+          files: ["internal/a_test.go"],
+        };
+        assert.strictEqual(
+          (await validateMessage("feat: x", opts)).valid,
+          false,
+        );
+        assert.strictEqual(
+          await affectsProductFiles({
+            repoRoot: dir,
+            files: ["internal/a_test.go"],
+          }),
+          false,
+        );
+        assert.strictEqual(
+          await affectsProductFiles({
+            repoRoot: dir,
+            files: ["internal/a.go"],
+          }),
+          true,
+        );
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
       }
     },
   );

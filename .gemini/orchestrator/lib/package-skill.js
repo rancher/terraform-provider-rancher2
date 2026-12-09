@@ -4,8 +4,62 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import { isMainModule } from "./is-main-module.js";
 
 const deflateRawAsync = promisify(zlib.deflateRaw);
+
+export const USAGE = `
+Usage: package-skill.js <skill-dir> [output-dir]
+
+Packages a skill directory into <output-dir>/<skill-name>.skill (a ZIP archive).
+
+Arguments:
+  skill-dir                     Skill directory containing SKILL.md
+  output-dir                    Directory for the archive (default: the parent of skill-dir)
+
+Options:
+  -h, --help                    Show this help message
+
+Entries are sorted by name independent of the locale and keep their Unix permission bits. Symlinks,
+.DS_Store, and editor backup files ending in "~" are skipped. Packaging fails if SKILL.md
+still contains a TODO placeholder. Use "--" before a directory name that starts with "-".
+`.trim();
+
+/**
+ * Parses command-line arguments for package-skill.
+ * @param {Array<string>} args
+ * @returns {{help: boolean, skillDir: string, outputDir: string, error?: string}}
+ */
+export function parsePackageArgs(args = []) {
+  const options = { help: false, skillDir: "", outputDir: "" };
+  const positionals = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === "-h" || arg === "--help") {
+      options.help = true;
+      return options;
+    }
+    if (arg.startsWith("-")) {
+      options.error = `Unknown option: ${arg}`;
+      return options;
+    }
+    positionals.push(arg);
+  }
+  if (positionals.length === 0) {
+    options.error = "A skill directory is required.";
+    return options;
+  }
+  if (positionals.length > 2) {
+    options.error = `Unexpected argument: '${positionals[2]}'`;
+    return options;
+  }
+  [options.skillDir, options.outputDir = ""] = positionals;
+  return options;
+}
 
 /**
  * Calculates DOS date and time for ZIP header from Date object.
@@ -35,8 +89,8 @@ export async function zipDirectory(sourceDir) {
 
   async function walk(dir, relPath = "") {
     const files = await fs.readdir(dir, { withFileTypes: true });
-    // Sort files for deterministic ZIP ordering
-    files.sort((a, b) => a.name.localeCompare(b.name));
+    // Sort by UTF-16 code unit order, which unlike localeCompare does not depend on the host locale
+    files.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
     for (const f of files) {
       if (f.name === ".DS_Store" || f.name.endsWith("~")) {
@@ -56,6 +110,7 @@ export async function zipDirectory(sourceDir) {
           name: entryRelPath.replace(/\\/g, "/"),
           data,
           mtime: stat.mtime,
+          mode: stat.mode,
         });
       }
     }
@@ -102,7 +157,7 @@ export async function zipDirectory(sourceDir) {
     // Central Directory Header (46 bytes + filename)
     const centralHeader = Buffer.alloc(46 + fileNameBuf.length);
     centralHeader.writeUInt32LE(0x02014b50, 0); // central file header signature
-    centralHeader.writeUInt16LE(20, 4); // version made by
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4); // version made by (Unix host, 2.0) so unzip honors the mode bits
     centralHeader.writeUInt16LE(20, 6); // version needed to extract
     centralHeader.writeUInt16LE(0x0800, 8); // bit flag
     centralHeader.writeUInt16LE(method, 10); // compression method
@@ -116,7 +171,10 @@ export async function zipDirectory(sourceDir) {
     centralHeader.writeUInt16LE(0, 32); // file comment length
     centralHeader.writeUInt16LE(0, 34); // disk number start
     centralHeader.writeUInt16LE(0, 36); // internal file attributes
-    centralHeader.writeUInt32LE((0o100644 << 16) >>> 0, 38); // external file attributes
+    centralHeader.writeUInt32LE(
+      ((0o100000 | (entry.mode & 0o777)) << 16) >>> 0,
+      38,
+    ); // external attrs (regular file + mode)
     centralHeader.writeUInt32LE(offset, 42); // relative offset of local header
     fileNameBuf.copy(centralHeader, 46);
 
@@ -170,27 +228,31 @@ export async function packageSkill(skillDir, outputDir) {
 }
 
 async function main() {
-  const args = process.argv.slice(2);
-  if (args.length < 1) {
-    console.error("Usage: package-skill.js <skill-dir> [output-dir]");
-    process.exit(1);
+  const options = parsePackageArgs(process.argv.slice(2));
+  if (options.help) {
+    console.log(USAGE);
+    return;
+  }
+  if (options.error) {
+    console.error(`Error: ${options.error}\n\n${USAGE}`);
+    process.exitCode = 1;
+    return;
   }
 
-  const skillDir = path.resolve(args[0]);
-  const outputDir = args[1] ? path.resolve(args[1]) : path.dirname(skillDir);
+  const skillDir = path.resolve(options.skillDir);
+  const outputDir = options.outputDir
+    ? path.resolve(options.outputDir)
+    : path.dirname(skillDir);
 
   try {
     const out = await packageSkill(skillDir, outputDir);
     console.log(`✅ Successfully packaged skill to: ${out}`);
   } catch (err) {
     console.error(`❌ Error packaging skill: ${err.message}`);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import {
   getRepoRoot,
@@ -62,7 +63,7 @@ const SCRIPT_SUITE_LABELS = {
 /**
  * Recursively locates test files matching test conventions.
  * @param {string} dir
- * @returns {Promise<Array<string>>}
+ * @returns {Promise<Array<string>>} Sorted paths, so suite order is the same on every filesystem
  */
 export async function findTestFiles(dir) {
   const testFiles = [];
@@ -90,7 +91,7 @@ export async function findTestFiles(dir) {
   } catch {
     // Ignore unreadable or missing directories
   }
-  return testFiles;
+  return testFiles.sort();
 }
 
 /**
@@ -226,7 +227,31 @@ export async function findSuiteTestFiles(suite, repoRoot) {
   for (const rel of SCRIPT_SUITE_DIRS[suite] || []) {
     files.push(...(await findTestFiles(path.join(repoRoot, rel))));
   }
-  return [...new Set(files)];
+  return [...new Set(files)].sort();
+}
+
+/**
+ * Runs `fn(env)` with a writable, empty global Git config when GIT_CONFIG_GLOBAL is `/dev/null`,
+ * so tests that run `git config --global` neither fail nor write to the developer's real config.
+ * Otherwise `fn` receives an empty env override. The temporary directory is removed afterwards.
+ * @template T
+ * @param {(env: object) => Promise<T>} fn - Receives env overrides for the child process
+ * @param {object} [options]
+ * @param {object} [options.env=process.env] - Environment to inspect
+ * @returns {Promise<T>}
+ */
+export async function withIsolatedGitConfig(fn, { env = process.env } = {}) {
+  if (env.GIT_CONFIG_GLOBAL !== "/dev/null") {
+    return fn({});
+  }
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-gitconfig-"));
+  const gitconfig = path.join(dir, ".gitconfig");
+  try {
+    await fs.writeFile(gitconfig, "");
+    return await fn({ GIT_CONFIG_GLOBAL: gitconfig });
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 }
 
 async function runScriptSuite(suite, { repoRoot, stdio, commandRunner }) {
@@ -239,10 +264,13 @@ async function runScriptSuite(suite, { repoRoot, stdio, commandRunner }) {
       stderr: `No ${SCRIPT_SUITE_LABELS[suite]} test files found`,
     };
   }
-  return commandRunner(process.execPath, ["--test", ...testFiles], {
-    cwd: repoRoot,
-    stdio,
-  });
+  return withIsolatedGitConfig((env) =>
+    commandRunner(process.execPath, ["--test", ...testFiles], {
+      cwd: repoRoot,
+      stdio,
+      env,
+    }),
+  );
 }
 
 /**

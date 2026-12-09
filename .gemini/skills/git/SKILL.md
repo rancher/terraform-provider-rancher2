@@ -99,7 +99,9 @@ Paths after `--` are always treated as paths, even when they begin with `-`:
 node ./scripts/stage-files.js -- -odd-name.txt
 ```
 
-To stage all modified tracked files:
+Paths are relative to the current working directory, like `git add`. Duplicate paths are staged once. A path that is missing from disk but tracked in the index is staged as a deletion (index only; nothing on disk is touched). A path that is neither on disk nor in the index is an error.
+
+To stage all modified tracked files (repository-wide, even when run from a subdirectory):
 
 ```bash
 node ./scripts/stage-files.js --all
@@ -131,7 +133,17 @@ To create a commit that blocks commits to `main`/`master`, validates against Con
 node ./scripts/commit.js -m "fix: your commit message"
 ```
 
-Product roots resolve in this order: `project.productPaths` in `.gemini/settings.json`, then layout detection (top-level directories containing Go sources, excluding tests, examples, docs, and tooling, plus root-level `.go` files such as `main.go`), then the fallback `internal/`. To see the roots for the current repository:
+Commits are signed by default (`-S`, using your git signing configuration). Pass `--no-gpg-sign` to opt out explicitly, for example in a sandbox without a signing key.
+
+Message validation runs the repository's `make lint-commit` target when one exists, so the local check matches CI:
+
+- The message is passed in the `COMMIT_MSG` environment variable.
+- The staged paths are written NUL-separated, relative to the repository root, to a temporary file passed as `COMMIT_FILES_FILE=<absolute path>`. `AFFECTS_PRODUCT=1` or `NO_AFFECTS_PRODUCT=1` is added when the product impact is known. The command runs from the repository root and the temporary file is deleted afterwards.
+- Exit 0 means valid. A non-zero exit means invalid, and the reason is taken from stderr (or stdout).
+- Only when `make` is missing or the Makefile has no `lint-commit` target does the script fall back to its built-in checks, with a visible warning that they may not match CI.
+- Merge commit subjects (`Merge ...`) skip message validation.
+
+Product roots resolve in this order: `project.productPaths` in `.gemini/settings.json`, then layout detection (top-level directories containing Go sources, excluding tests, examples, docs, and tooling, plus root-level `.go` files such as `main.go`), then the fallback `internal/`. Files matching `project.testFileSuffixes` (default `["_test.go"]`; an empty array disables the exclusion) never count as product changes. To see the roots for the current repository:
 
 ```bash
 node ./scripts/product-roots.js
@@ -150,6 +162,8 @@ To safely amend the latest commit with your developer signature (`-s`), validate
 ```bash
 node ./scripts/amend.js [-m "fix: your updated commit message"]
 ```
+
+Without `-m`, the existing message is kept verbatim (`--no-edit`), including its body and trailers. The amended commit is signed by default; pass `--no-gpg-sign` to opt out.
 
 To reset commit author identity to match your current git user config:
 
@@ -183,11 +197,13 @@ To push a specific branch or target remote:
 node ./scripts/push.js [-r <remote>] [-b <branch>]
 ```
 
-To safe force-push using `--force-with-lease`:
+To safe force-push using `--force-with-lease --force-if-includes` (the remote-tracking ref is not refreshed first, so a push over commits you have not seen is rejected as stale):
 
 ```bash
 node ./scripts/push.js -f
 ```
+
+The branch must be a plain branch name. Refspecs (`a:b`), `refs/...` names, and names that `git check-ref-format --branch` rejects are refused.
 
 To set upstream tracking on push:
 
@@ -214,3 +230,7 @@ node ./scripts/push.js --dry-run
   ```bash
   node ./scripts/get_deleted_file.js <file_path> [commit_or_rev]
   ```
+
+## Implementation Notes
+
+- Scripts decide whether they run as the entry point with `scripts/is-main-module.js`, which compares real paths, so they work through symlinks and when invoked without the `.js` extension.

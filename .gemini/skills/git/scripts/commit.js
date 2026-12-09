@@ -12,6 +12,7 @@ import {
 } from "./product-roots.js";
 import { pushBranch } from "./push.js";
 import { chunkPaths } from "./stage-files.js";
+import { isMainModule } from "./is-main-module.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -103,7 +104,8 @@ function describeProductBoundary(productRoots) {
  * @param {object} params
  * @param {string} params.message
  * @param {boolean} params.affectsProduct
- * @param {boolean} [params.isMerge]
+ * @param {boolean} [params.isMerge] - True for a merge commit; any subject starting with
+ *   `Merge ` is treated as a merge too, matching the CI validator.
  * @param {Array<string>} [params.productRoots] - Resolved product roots, named in boundary errors
  * @returns {{valid: boolean, reason?: string}}
  */
@@ -118,7 +120,7 @@ export function validateCommitMessage({
   }
 
   const subject = message.split("\n")[0].trim().replace(/\r$/, "");
-  if (isMerge) {
+  if (isMerge || isMergeSubject(subject)) {
     return { valid: true };
   }
 
@@ -170,112 +172,209 @@ export function validateCommitTitle(title, affectsProduct, isMerge = false) {
 }
 
 /**
- * Validates a commit message using the repository Makefile interface (`make lint-commit`),
- * falling back to in-process conventional commit validation if make lint-commit is not defined.
+ * Reports whether a commit subject is a standard git merge subject (`Merge branch ...`,
+ * `Merge pull request ...`). The CI validator skips these, so local validation does too.
+ * @param {string} subject
+ * @returns {boolean}
+ */
+export function isMergeSubject(subject) {
+  return /^Merge\s+/i.test((subject || "").trim());
+}
+
+/**
+ * Output that means the repository Makefile has no `lint-commit` target. GNU make 4.x
+ * quotes the target as 'lint-commit'; make 3.81 (macOS /usr/bin/make) uses `lint-commit'.
+ */
+export const LINT_COMMIT_MISSING_PATTERN =
+  /No rule to make target [`']lint-commit'/;
+
+/**
+ * Runs the repository commit-lint contract:
+ *
+ * - The message is passed in env `COMMIT_MSG`.
+ * - The staged paths, NUL-separated and relative to the repository root, are written to a
+ *   temp file passed as `COMMIT_FILES_FILE=<abs path>`; the file is deleted afterwards.
+ * - `AFFECTS_PRODUCT=1` or `NO_AFFECTS_PRODUCT=1` is added when product impact is known.
+ * - make runs in the repository root. Exit 0 means valid; non-zero means invalid, with the
+ *   reason on stderr or stdout.
+ *
+ * Returns status `missing` (the caller falls back) only when make itself is not installed
+ * (ENOENT) or the Makefile has no `lint-commit` target; every other failure is `invalid`.
+ * @param {object} params
+ * @param {string} params.message
+ * @param {Array<string>} [params.files] - Staged paths, relative to the repository root
+ * @param {boolean} [params.affectsProduct]
+ * @param {string} params.repoRoot
+ * @param {Function} [params.execFileFn] - Injectable promisified execFile
+ * @returns {Promise<{status: 'valid'|'invalid'|'missing', reason?: string}>}
+ */
+export async function runLintCommit({
+  message,
+  files = [],
+  affectsProduct,
+  repoRoot,
+  execFileFn = execFileAsync,
+}) {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "lint-commit-"));
+  const filesFile = path.join(tmpDir, "files");
+  try {
+    await fs.writeFile(filesFile, files.map((f) => `${f}\0`).join(""));
+    const args = ["lint-commit", `COMMIT_FILES_FILE=${filesFile}`];
+    if (affectsProduct === true) {
+      args.push("AFFECTS_PRODUCT=1");
+    } else if (affectsProduct === false) {
+      args.push("NO_AFFECTS_PRODUCT=1");
+    }
+    try {
+      await execFileFn("make", args, {
+        cwd: repoRoot,
+        env: { ...process.env, COMMIT_MSG: message },
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      return { status: "valid" };
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return { status: "missing", reason: "'make' is not installed" };
+      }
+      const stderr = (err?.stderr || "").toString().trim();
+      const stdout = (err?.stdout || "").toString().trim();
+      if (LINT_COMMIT_MISSING_PATTERN.test(`${stderr}\n${stdout}`)) {
+        return {
+          status: "missing",
+          reason: "the Makefile has no 'lint-commit' target",
+        };
+      }
+      const output = stderr || stdout || err?.message || String(err);
+      const reason = output
+        .split("\n")
+        .filter((line) => !/^make(\[\d+\])?: /.test(line))
+        .join("\n")
+        .trim();
+      return { status: "invalid", reason: reason || output };
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Validates a commit message. The repository Makefile (`make lint-commit`, see
+ * runLintCommit) is authoritative when it exists, so local checks match CI. When make or
+ * the target is missing, a visible warning is printed and the built-in conventional commit,
+ * product boundary, and spelling checks run instead. Merge subjects are always accepted.
+ *
+ * Injecting `checkSpellingFn` without `lintCommitFn` selects the built-in checks (tests and
+ * callers that must not run make); pass `lintCommitFn` to control the make step directly,
+ * or `null` to skip it.
  * @param {object} params
  * @param {string} params.message
  * @param {boolean} params.affectsProduct
+ * @param {Array<string>} [params.files] - Staged paths, relative to the repository root
+ * @param {boolean} [params.isMerge]
  * @param {Function} [params.checkSpellingFn]
  * @param {string} [params.repoRoot]
  * @param {Array<string>} [params.productRoots] - Resolved product roots, named in boundary errors
+ * @param {Function|null} [params.lintCommitFn] - Defaults to runLintCommit
+ * @param {Function} [params.warn] - Receives the fallback warning
  * @returns {Promise<{valid: boolean, reason?: string}>}
  */
 export async function validateCommit({
   message,
   affectsProduct,
+  files = [],
   isMerge = false,
   checkSpellingFn = checkSpelling,
   repoRoot = null,
   git = simpleGit(),
   productRoots,
+  lintCommitFn,
+  warn = (msg) => console.warn(msg),
 }) {
+  if (!message || !message.trim()) {
+    return { valid: false, reason: "Missing commit message." };
+  }
+  const subject = message.split("\n")[0].trim();
+  if (isMerge || isMergeSubject(subject)) {
+    return { valid: true };
+  }
+
   const root = repoRoot || (await getRepoRoot(git));
+  const lint =
+    lintCommitFn !== undefined
+      ? lintCommitFn
+      : checkSpellingFn === checkSpelling
+        ? runLintCommit
+        : null;
+
+  if (typeof lint === "function") {
+    const result = await lint({
+      message,
+      files,
+      affectsProduct,
+      repoRoot: root,
+    });
+    if (result.status === "valid") {
+      return { valid: true };
+    }
+    if (result.status === "invalid") {
+      return { valid: false, reason: result.reason };
+    }
+    warn(
+      `⚠️ make lint-commit is unavailable (${result.reason}); using the built-in commit checks, which may not match CI.`,
+    );
+  }
 
   const syncResult = validateCommitMessage({
     message,
     affectsProduct,
-    isMerge,
     productRoots,
   });
   if (!syncResult.valid) {
     return syncResult;
   }
-
-  if (isMerge) {
-    return { valid: true };
-  }
-
-  const subject = message.split("\n")[0].trim();
-
-  if (checkSpellingFn !== checkSpelling) {
-    if (typeof checkSpellingFn === "function") {
-      const spellResult = await checkSpellingFn(subject, root);
-      if (!spellResult.valid && !spellResult.skipped) {
-        return spellResult;
-      }
+  if (typeof checkSpellingFn === "function") {
+    const spellResult = await checkSpellingFn(subject, root);
+    if (!spellResult.valid && !spellResult.skipped) {
+      return spellResult;
     }
-    return { valid: true };
   }
-
-  // Primary contract: Delegate to Makefile interface
-  try {
-    const makeArgs = [
-      "lint-commit",
-      affectsProduct ? "AFFECTS_PRODUCT=1" : "NO_AFFECTS_PRODUCT=1",
-    ];
-    await execFileAsync("make", makeArgs, {
-      cwd: root,
-      env: { ...process.env, COMMIT_MSG: message },
-    });
-    return { valid: true };
-  } catch (err) {
-    const stderr = (err.stderr || "").toString().trim();
-    const stdout = (err.stdout || "").toString().trim();
-    const output = stderr || stdout || err.message;
-
-    // If makefile has no lint-commit target, fall back to portable in-process validation
-    if (
-      output.includes("No rule to make target 'lint-commit'") ||
-      output.includes("no target")
-    ) {
-      if (typeof checkSpellingFn === "function") {
-        const spellResult = await checkSpellingFn(subject, root);
-        if (!spellResult.valid && !spellResult.skipped) {
-          return spellResult;
-        }
-      }
-      return { valid: true };
-    }
-
-    const cleanReason = output
-      .replace(/^make:.*?\n/m, "")
-      .replace(/^node .*?\n/m, "")
-      .trim();
-
-    return { valid: false, reason: cleanReason || output };
-  }
+  return { valid: true };
 }
 
 /**
- * Returns the diff summary files for `baseArgs`, optionally scoped to `files`. Scoped paths
+ * Lists paths changed by `baseArgs` (passed to `git diff`), optionally scoped to `files`.
+ * Paths are relative to the repository root, NUL-delimited so unusual names survive, and
+ * renames are split into a deletion plus an addition so both sides count. Scoped paths
  * always follow `--` and are passed in chunks bounded by argv size, so dash-prefixed names
  * stay paths and long path lists cannot exceed ARG_MAX (E2BIG).
  * @param {import('simple-git').SimpleGit} git
  * @param {Array<string>} baseArgs
- * @param {Array<string>|null} files
- * @returns {Promise<Array<{file: string}>>}
+ * @param {Array<string>|null} [files]
+ * @returns {Promise<Array<string>>}
  */
-async function diffFilesInScope(git, baseArgs, files) {
+export async function listDiffPaths(git, baseArgs, files = null) {
+  const base = [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--name-only",
+    "-z",
+    "--no-renames",
+    "--no-ext-diff",
+    ...baseArgs,
+  ];
+  const outputs = [];
   if (!files) {
-    return (await git.diffSummary(baseArgs)).files;
+    outputs.push(await git.raw(base));
+  } else {
+    for (const chunk of chunkPaths(files)) {
+      outputs.push(await git.raw([...base, "--", ...chunk]));
+    }
   }
-  const result = [];
-  for (const chunk of chunkPaths(files)) {
-    result.push(
-      ...(await git.diffSummary([...baseArgs, "--", ...chunk])).files,
-    );
-  }
-  return result;
+  const paths = outputs
+    .flatMap((out) => (out || "").split("\0"))
+    .filter(Boolean);
+  return [...new Set(paths)];
 }
 
 /**
@@ -294,10 +393,7 @@ async function commitPaths({ git, message, files, gpgSign }) {
   try {
     const pathspecFile = path.join(tmpDir, "pathspec");
     await fs.writeFile(pathspecFile, files.map((f) => `${f}\0`).join(""));
-    const args = ["commit", "-s"];
-    if (gpgSign) {
-      args.push("-S");
-    }
+    const args = ["commit", "-s", gpgSign ? "-S" : "--no-gpg-sign"];
     args.push(
       "-m",
       message,
@@ -314,19 +410,24 @@ async function commitPaths({ git, message, files, gpgSign }) {
 
 /**
  * Creates a validated commit, blocking main/master branch commits and enforcing all checks.
+ * Commits are signed off and GPG-signed by default; pass `gpgSign: false` to opt out.
  * @param {object} params
  * @param {import('simple-git').SimpleGit} [params.git]
  * @param {string} params.message
  * @param {Function} [params.checkSpellingFn]
+ * @param {Function|null} [params.lintCommitFn] - See validateCommit
+ * @param {boolean} [params.gpgSign=true]
  * @param {boolean} [params.push=false]
  * @param {object} [params.pushOptions={}]
+ * @param {Array<string>} [params.files] - Restrict the commit to these paths
  * @returns {Promise<object>} Commit summary
  */
 export async function createCommit({
   git = simpleGit(),
   message,
   checkSpellingFn = checkSpelling,
-  gpgSign = false,
+  lintCommitFn,
+  gpgSign = true,
   push = false,
   pushOptions = {},
   files = undefined,
@@ -343,17 +444,13 @@ export async function createCommit({
   }
 
   const scoped = Array.isArray(files) && files.length > 0;
-  const stagedFiles = await diffFilesInScope(
+  const stagedFiles = await listDiffPaths(
     git,
-    ["--no-ext-diff", "--cached"],
+    ["--cached"],
     scoped ? files : null,
   );
   if (stagedFiles.length === 0) {
-    const unstagedFiles = await diffFilesInScope(
-      git,
-      ["--no-ext-diff"],
-      scoped ? files : null,
-    );
+    const unstagedFiles = await listDiffPaths(git, [], scoped ? files : null);
     if (unstagedFiles.length === 0) {
       throw new Error(
         "No changes to commit (working tree clean and staging area empty).",
@@ -366,14 +463,16 @@ export async function createCommit({
   }
 
   const root = await getRepoRoot(git);
-  const roots = await getProductRoots(root);
+  const { roots, testFileSuffixes } = resolveProductRoots(root);
   const affectsProduct = stagedFiles.some((f) =>
-    fileAffectsProduct(f.file, roots),
+    fileAffectsProduct(f, roots, { testFileSuffixes }),
   );
   const validation = await validateCommit({
     message,
     affectsProduct,
+    files: stagedFiles,
     checkSpellingFn,
+    lintCommitFn,
     repoRoot: root,
     git,
     productRoots: roots,
@@ -387,9 +486,7 @@ export async function createCommit({
     result = await commitPaths({ git, message, files, gpgSign });
   } else {
     const commitOptions = { "-s": null };
-    if (gpgSign) {
-      commitOptions["-S"] = null;
-    }
+    commitOptions[gpgSign ? "-S" : "--no-gpg-sign"] = null;
     result = await git.commit(message, undefined, commitOptions);
   }
   const summary = { ...result, branch: result.branch || currentBranch };
@@ -464,13 +561,15 @@ export function parseCommitArgs(args) {
 
 /**
  * Parses commit options including -p / --push and push flags.
+ * Commits are signed by default; `--no-gpg-sign` opts out. `-S` is accepted for compatibility.
  * @param {Array<string>} args
- * @returns {{message: string, push: boolean, pushArgs: {force: boolean, setUpstream: boolean}}}
+ * @returns {{message: string, gpgSign: boolean, push: boolean, pushArgs: {force: boolean, setUpstream: boolean}}}
  */
 export function parseCommitOptions(args) {
   if (!args || args.length === 0) {
     return {
       message: "",
+      gpgSign: true,
       push: false,
       pushArgs: { force: false, setUpstream: false },
     };
@@ -479,7 +578,7 @@ export function parseCommitOptions(args) {
   let push = false;
   let force = false;
   let setUpstream = false;
-  let gpgSign = false;
+  let gpgSign = true;
   const files = [];
   let inFiles = false;
   const remainingArgs = [];
@@ -519,6 +618,8 @@ export function parseCommitOptions(args) {
       setUpstream = true;
     } else if (arg === "-S" || arg === "--gpg-sign" || arg === "--gpg") {
       gpgSign = true;
+    } else if (arg === "--no-gpg-sign") {
+      gpgSign = false;
     } else {
       remainingArgs.push(arg);
     }
@@ -544,13 +645,21 @@ Creates a validated conventional commit with spellcheck and SemVer branch safety
 
 Options:
   -m, --message <text>   Specify commit message text (supports multiple flags)
-  -S, --gpg-sign         Cryptographically sign commit with GPG (-S)
+  -S, --gpg-sign         Sign the commit (the default; kept for compatibility)
+  --no-gpg-sign          Do not sign the commit (passes --no-gpg-sign to git explicitly)
   -p, --push             Push commit to personal fork remote ('origin') immediately
   -f, --force            When used with --push, safe force-push with '--force-with-lease'
   -u, --set-upstream     When used with --push, set upstream tracking
   --files <file...>      Restrict commit strictly to specified files (stops at the next flag)
   --                     Treat every following argument as a file to commit
   -h, --help             Show this help message
+
+Commits are always signed off (-s) and signed (-S) unless --no-gpg-sign is given.
+
+Validation: the message is checked by the repository's 'make lint-commit' target. COMMIT_MSG holds the
+message and COMMIT_FILES_FILE points at a NUL-separated list of the staged paths, relative to the repo root.
+AFFECTS_PRODUCT=1 or NO_AFFECTS_PRODUCT=1 is added when product impact is known. When make is missing or
+the target does not exist, a warning is printed and the built-in checks are used instead.
 `);
 }
 
@@ -592,9 +701,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

@@ -17,6 +17,9 @@ The `codebase-search` skill provides standardized, asynchronous Node.js utilitie
   ```bash
   node .gemini/skills/codebase-search/scripts/<script_name>.js --help
   ```
+- **Paths are relative to the repository root**: `find-files.js` and `grep.js` resolve the search path against the repository root, not the current directory, so `.` always means the whole repository, even when run from a sub-directory. Paths that escape the repository root are rejected.
+- **End of options (`--`)**: Arguments after a bare `--` are treated as positionals, so patterns and paths that start with `-` can be passed. Positional arguments beyond the ones a script accepts are rejected with `Unexpected argument`.
+- **Partial errors become warnings**: When `rg`/`rga` exits with an error for some paths (for example an unreadable file or a corrupt archive) but still produced results, `find-files.js` and `grep.js` keep the results and report the errors as warnings, printed to stderr or included as a `warnings` array with `--json`.
 
 ## Core Tasks
 
@@ -34,6 +37,12 @@ node .gemini/skills/codebase-search/scripts/find-files.js -e md
 
 # Search inside a specific sub-directory
 node .gemini/skills/codebase-search/scripts/find-files.js -p "*.tf" internal/
+
+# A lone path-like argument that names an existing directory is used as the search path
+node .gemini/skills/codebase-search/scripts/find-files.js internal/provider
+
+# Extensions combined with a glob return only files matching both
+node .gemini/skills/codebase-search/scripts/find-files.js -e go -p "*test*"
 
 # Include hidden files or search ignored files
 node .gemini/skills/codebase-search/scripts/find-files.js --hidden
@@ -62,6 +71,10 @@ node .gemini/skills/codebase-search/scripts/grep.js -F "func (d *LocalDirectory)
 
 # Whole word search
 node .gemini/skills/codebase-search/scripts/grep.js -w "Resource"
+
+# Patterns that start with "-" (via -e/--regexp, or after --)
+node .gemini/skills/codebase-search/scripts/grep.js -e "--force" internal/
+node .gemini/skills/codebase-search/scripts/grep.js -F -- "-1"
 
 # Scoped to a specific directory or file
 node .gemini/skills/codebase-search/scripts/grep.js "Client" internal/provider/

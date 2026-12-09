@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { Octokit } from "octokit";
@@ -11,16 +13,19 @@ export const sys = {
 
 /**
  * Returns true when the module identified by `metaUrl` is the script node was invoked with.
- * Compares real paths so invocation through symlinks (e.g. `.agents/skills` -> `.gemini/skills`) works.
+ * Compares real paths so invocation through symlinks (e.g. `.agents/skills` -> `.gemini/skills`) works,
+ * and resolves the entry like Node does so a script path without the `.js` extension still matches.
  * @param {string} metaUrl - The caller's `import.meta.url`
+ * @param {string} [argv1=process.argv[1]] - The entry script path
  * @returns {boolean}
  */
-export function isMainModule(metaUrl) {
+export function isMainModule(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) {
+    return false;
+  }
   try {
-    return (
-      Boolean(process.argv[1]) &&
-      realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl))
-    );
+    const entry = createRequire(metaUrl).resolve(path.resolve(argv1));
+    return realpathSync(entry) === realpathSync(fileURLToPath(metaUrl));
   } catch {
     return false;
   }
@@ -287,7 +292,7 @@ export function parseIssueRef(ref) {
   // Anchored to the full URL so another host or a string that merely contains a GitHub path
   // is rejected instead of silently targeting a different repository.
   const urlMatch = value.match(
-    /^https?:\/\/(?:www\.)?github\.com\/([^/\s?#]+)\/([^/\s?#]+)\/(?:issues|pull)\/(\d+)(?:[/?#]\S*)?$/i,
+    /^https?:\/\/(?:www\.)?github\.com\/([^/\s?#]+)\/([^/\s?#]+)\/(?:issues|pull)\/([1-9]\d*)(?:[/?#]\S*)?$/i,
   );
   if (urlMatch) {
     return {
@@ -297,7 +302,7 @@ export function parseIssueRef(ref) {
     };
   }
 
-  const crossRepoMatch = value.match(/^([^/\s#]+)\/([^/\s#]+)#(\d+)$/);
+  const crossRepoMatch = value.match(/^([^/\s#]+)\/([^/\s#]+)#([1-9]\d*)$/);
   if (crossRepoMatch) {
     return {
       owner: crossRepoMatch[1],
@@ -306,7 +311,8 @@ export function parseIssueRef(ref) {
     };
   }
 
-  const numberMatch = value.match(/^#?(\d+)$/);
+  // Issue numbers start at 1, so '#0' and zero-padded values are rejected.
+  const numberMatch = value.match(/^#?([1-9]\d*)$/);
   if (numberMatch) {
     return { number: parseInt(numberMatch[1], 10) };
   }

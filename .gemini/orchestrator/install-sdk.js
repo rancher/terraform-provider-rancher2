@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { isMainModule } from "./lib/is-main-module.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -60,23 +61,41 @@ async function runCommand(file, args, cwd, extraEnv = {}) {
   }
 }
 
+/**
+ * Resolves where the SDK is built and installed, independent of the caller's cwd.
+ * The SDK always goes into the isolated .gemini/node_modules. The host repository's
+ * node_modules is only populated when the host is itself a Node project (has a package.json).
+ * The temporary build checkout lives under the gitignored .gemini/tmp directory.
+ * @param {string} geminiDir - Absolute path to the .gemini directory
+ * @param {{access: (p: string) => Promise<void>}} [fsModule] - fs/promises-compatible module
+ * @returns {Promise<{tmpDir: string, destNodeModulesList: string[]}>}
+ */
+export async function resolveSdkPaths(geminiDir, fsModule = fs) {
+  const repoRoot = path.resolve(geminiDir, "..");
+  const tmpDir = path.join(geminiDir, "tmp", ".tmp-gemini-sdk");
+  const geminiNodeModules = path.join(geminiDir, "node_modules");
+  const destNodeModulesList = [geminiNodeModules];
+
+  try {
+    await fsModule.access(path.join(repoRoot, "package.json"));
+    const rootNodeModules = path.join(repoRoot, "node_modules");
+    if (rootNodeModules !== geminiNodeModules) {
+      destNodeModulesList.push(rootNodeModules);
+    }
+  } catch {
+    // Host is not a Node project, leave its node_modules untouched
+  }
+
+  return { tmpDir, destNodeModulesList };
+}
+
 async function main() {
   const repoUrl = "https://github.com/google-gemini/gemini-cli.git";
   const tag = "6a466a7e2fe2b1255752c1e74f69b31f0216084d";
-  const tmpDir = path.join(process.cwd(), ".tmp-gemini-sdk");
 
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const geminiDir = path.resolve(scriptDir, "..");
-  const destNodeModulesList = [path.join(process.cwd(), "node_modules")];
-  const geminiNodeModules = path.join(geminiDir, "node_modules");
-  if (geminiNodeModules !== destNodeModulesList[0]) {
-    try {
-      await fs.access(geminiDir);
-      destNodeModulesList.push(geminiNodeModules);
-    } catch {
-      // ignore
-    }
-  }
+  const { tmpDir, destNodeModulesList } = await resolveSdkPaths(geminiDir);
 
   // Prepend local bin directories to ensure tools like tsc are directly in PATH
   const localBin = path.join(tmpDir, "node_modules", ".bin");
@@ -91,6 +110,8 @@ async function main() {
 
   // 1. Clean up stale directories
   await cleanDir(tmpDir);
+  // .gemini/tmp is gitignored and may not exist on a fresh checkout
+  await fs.mkdir(path.dirname(tmpDir), { recursive: true });
 
   try {
     // 2. Clone the repository single branch/tag
@@ -213,4 +234,6 @@ async function main() {
   }
 }
 
-main();
+if (isMainModule(import.meta.url)) {
+  main();
+}

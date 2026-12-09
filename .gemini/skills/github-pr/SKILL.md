@@ -125,6 +125,8 @@ To output full comments and review thread data in structured JSON format:
 node ./scripts/read_comments.js [pr_number_or_current] --json
 ```
 
+Unknown flags (e.g. `--unresolved-only`) and more than one PR target are rejected. If the GraphQL review thread query fails, the script prints a warning on stderr and falls back to REST comments, which have no thread IDs and no resolution status (so `--unresolved` cannot filter them). Authentication and permission errors (401/403, `FORBIDDEN`, `UNAUTHORIZED`) are fatal instead of falling back.
+
 ### 6. Respond to Comments and Reply to Reviews
 
 - **Reply directly to a code review comment or thread**:
@@ -140,6 +142,8 @@ node ./scripts/read_comments.js [pr_number_or_current] --json
   node ./scripts/reply-comment.js [pr_number_or_current] <comment_id_or_thread_id> [-m "Your reply text"]
   ```
 
+  A PR given after the body must be written as `#123`, a PR URL, or `current`, or passed with `-p`. A trailing bare number stays in the body, so `reply-comment.js 3012345678 Fixed in PR 42` posts "Fixed in PR 42". When the first two arguments are both numbers, they are read as `<pr> <comment_id>` and a trailing `#N` stays in the body, so `reply-comment.js 469 3012345678 Fixed in #470` replies on PR 469. Use `-p` when the body itself is a number. Without a PR target, the script looks up the PR that owns the comment before falling back to the current branch PR. An explicit `-p` target that cannot be resolved is an error.
+
 - **Add general PR comment or reply via respond_comment**:
   - Add general conversation comment:
     ```bash
@@ -149,6 +153,11 @@ node ./scripts/read_comments.js [pr_number_or_current] --json
     ```bash
     node ./scripts/respond_comment.js [pr_number_or_current] <comment_id_or_thread_id> [-m "Your reply text"]
     ```
+  - Target a PR unambiguously with `-p` / `--pr`:
+    ```bash
+    node ./scripts/respond_comment.js -p <pr_target> [comment_id_or_general] -m "Your comment text"
+    ```
+  - A bare leading number followed by two or more unquoted words (e.g. `respond_comment.js 5 files changed`) is rejected as ambiguous. Quote the body, write the PR as `#5`, or use `-p` / `-m`. A single argument after a bare number (`respond_comment.js 5 "Looks good"`) is posted on PR #5, since the script cannot see shell quoting.
 
 ### 7. Resolve and Unresolve Review Threads
 
@@ -170,6 +179,8 @@ To unresolve a previously resolved thread, pass `--unresolve`:
 node ./scripts/resolve_comment.js <thread_id_or_comment_id> [pr_number] --unresolve
 ```
 
+Unknown flags such as `--unresolved` or `-u` and extra arguments are rejected, so a typo never resolves a thread you meant to unresolve. For a numeric comment ID without a PR target, the script looks up the PR that owns the comment before falling back to the current branch PR. An explicit `-p` target that cannot be resolved is an error.
+
 ### 8. Update PR Title, Description, and State
 
 To edit the title and/or description of a pull request:
@@ -184,4 +195,12 @@ You can also use `--title` / `-t`, `--body` / `-b`, and `--state` / `-s` flags t
 node ./scripts/update_pr.js [pr_number_or_current] [--title "New Title"] [--body "New Description Body"] [--state open|closed]
 ```
 
-_Note: All commands accepting a `pr_number` also accept full GitHub PR URLs (e.g. `https://github.com/owner/repo/pull/123`)._
+To read a long description from a file, use `--body-file` / `-F`:
+
+```bash
+node ./scripts/update_pr.js [pr_number_or_current] --body-file /tmp/pr-body.md
+```
+
+Unknown flags are rejected instead of being written to the PR (e.g. `update_pr.js 42 --titel X` fails rather than setting the title to `--titel`). Flag values must not look like options; use the `=` form for a value that starts with `-` (e.g. `--title='-x: fix'`). `--state` accepts only `open` or `closed`.
+
+_Note: All commands accepting a `pr_number` also accept full GitHub PR URLs (e.g. `https://github.com/owner/repo/pull/123`). The URL must be anchored (`https://github.com/<owner>/<repo>/pull/<n>`) and its owner/repo must match the target repository; a URL for another repository is an error. Set `GH_REPO` to target a different repository. The scripts in this skill reject unknown options instead of treating them as text._

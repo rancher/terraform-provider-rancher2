@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { getRepoRoot, isCommandAvailable } from "./utils.js";
+import { isMainModule } from "./is-main-module.js";
 
 export const USAGE = `
 Usage: node interactive.js [query] [options]
@@ -118,9 +119,6 @@ async function main() {
   process.exit(code);
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

@@ -20,11 +20,16 @@ an up-to-date source location, performing all necessary migration and contract s
 
 Besides copying .gemini, the update:
   - removes any nested .gemini/.gemini directory
+  - removes entries whose type changed (file <-> directory) before copying
+  - prunes only stale files that a previous sync installed, as recorded in
+    .gemini/.platform-manifest.json (written on every sync; commit it). Other
+    target-only files under .gemini belong to the repository and are kept
   - preserves the target's project.productPaths (or seeds a legacy repo-specific
     DEFAULT_PRODUCT_ROOTS customization) in .gemini/settings.json
   - mirrors the source .agents symlinks so Antigravity (agy) finds the platform
   - warns when installed files are ignored by Git in the target
-  - adds missing make targets (acc delegates to testacc when present)
+  - adds missing make targets (acc delegates to testacc when present); targets
+    defined in included makefiles count as present
   - formats with Prettier, then applies the target's own ESLint config (eslint --fix)
 
 Arguments:
@@ -32,7 +37,9 @@ Arguments:
 
 Options:
   -s, --source <path>       Explicit path to source .gemini directory
-  -t, --target <path>       Target repository root (default: current working directory)
+  -t, --target <path>       Target repository root (default: the Git top-level of the
+                            current directory, or of INIT_CWD under 'npm run update';
+                            without --target the default must contain .git)
       --skip-install        Skip dependency installation (npm ci && install-sdk)
       --skip-validation     Skip validation checks after installation
       --dry-run             Simulate updates without modifying files
@@ -262,19 +269,11 @@ export async function resolveSourceGemini(sourceInput) {
 }
 
 /**
- * Resolves and validates the target repository root.
- * @param {string} [targetInput]
- * @returns {Promise<string>} Absolute path to target repository root
+ * Throws unless `root` is an existing directory.
+ * @param {string} root
+ * @returns {Promise<void>}
  */
-export async function resolveTargetRoot(targetInput) {
-  let defaultDir = process.env.INIT_CWD || process.cwd();
-  if (!targetInput && path.basename(defaultDir) === ".gemini") {
-    defaultDir = path.dirname(defaultDir);
-  }
-  const root = targetInput
-    ? path.resolve(process.cwd(), targetInput.trim())
-    : defaultDir;
-
+async function assertTargetDirectory(root) {
   if (!(await pathExists(root))) {
     throw new Error(`Target repository root does not exist: '${root}'`);
   }
@@ -282,6 +281,58 @@ export async function resolveTargetRoot(targetInput) {
   const stat = await fs.stat(root);
   if (!stat.isDirectory()) {
     throw new Error(`Target repository root is not a directory: '${root}'`);
+  }
+}
+
+/**
+ * Resolves and validates the target repository root.
+ *
+ * An explicit `--target` is used as given. Otherwise the starting directory is INIT_CWD when the
+ * script runs through `npm run update` (npm_lifecycle_event === 'update'), else the current working
+ * directory; a trailing `.gemini` is stripped and the Git top-level of that directory is used. A
+ * stale INIT_CWD outside the npm script is ignored, and a default that is not a Git repository root
+ * is refused so the sync never writes into a subdirectory or an unrelated tree.
+ * @param {string} [targetInput]
+ * @param {object} [options]
+ * @param {object} [options.env=process.env]
+ * @param {string} [options.cwd=process.cwd()]
+ * @param {Function} [options.runCmd=execFileAsync]
+ * @returns {Promise<string>} Absolute path to target repository root
+ */
+export async function resolveTargetRoot(
+  targetInput,
+  { env = process.env, cwd = process.cwd(), runCmd = execFileAsync } = {},
+) {
+  if (targetInput && targetInput.trim()) {
+    const root = path.resolve(cwd, targetInput.trim());
+    await assertTargetDirectory(root);
+    return root;
+  }
+
+  let startDir =
+    env.npm_lifecycle_event === "update" && env.INIT_CWD ? env.INIT_CWD : cwd;
+  if (path.basename(startDir) === ".gemini") {
+    startDir = path.dirname(startDir);
+  }
+  await assertTargetDirectory(startDir);
+
+  let root = startDir;
+  try {
+    const { stdout } = await runCmd("git", ["rev-parse", "--show-toplevel"], {
+      cwd: startDir,
+    });
+    if (stdout && stdout.trim()) {
+      root = stdout.trim();
+    }
+  } catch {
+    // Not inside a Git work tree; the .git check below reports it
+  }
+
+  if (!(await pathExists(path.join(root, ".git")))) {
+    throw new Error(
+      `Target '${root}' is not a Git repository root (no .git found). ` +
+        "Run from inside the target repository or pass --target <path>.",
+    );
   }
 
   return root;
@@ -394,13 +445,9 @@ export async function cleanObsoleteFiles(
   return cleaned;
 }
 
-/**
- * Copies source .gemini into target repository, excluding transient artifacts.
- * @param {string} sourceGemini
- * @param {string} targetGemini
- * @param {object} [options]
- * @returns {Promise<{copied: boolean}>}
- */
+/** Name of the manifest (inside the target .gemini) listing the files installed by the previous sync. */
+export const PLATFORM_MANIFEST = ".platform-manifest.json";
+
 /**
  * Determines if a relative path inside .gemini is local or transient.
  * @param {string} relPath
@@ -419,6 +466,7 @@ export function isLocalOrExcluded(relPath) {
     topDir === ".git" ||
     topDir === ".gemini" ||
     topDir.startsWith(".tmp-") ||
+    relPath === PLATFORM_MANIFEST ||
     base.endsWith(".log") ||
     base === ".env" ||
     relPath === ".env"
@@ -426,25 +474,180 @@ export function isLocalOrExcluded(relPath) {
 }
 
 /**
+ * Lists the files (non-directory entries, including symlinks) a sync copies from the source .gemini.
+ * @param {string} sourceGemini
+ * @returns {Promise<Array<string>>} Sorted POSIX paths relative to the source .gemini
+ */
+export async function listSourceFiles(sourceGemini) {
+  const files = [];
+  const walk = async (dir, rel) => {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (isLocalOrExcluded(entryRel)) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        await walk(path.join(dir, entry.name), entryRel);
+      } else {
+        files.push(entryRel);
+      }
+    }
+  };
+  await walk(sourceGemini, "");
+  return files.sort();
+}
+
+/**
+ * Reads the list of files installed by the previous sync.
+ * @param {string} targetGemini
+ * @param {object} [options]
+ * @returns {Promise<Set<string>|null>} The installed paths, or null when there is no usable manifest
+ */
+export async function readPlatformManifest(
+  targetGemini,
+  { log = console.log } = {},
+) {
+  const manifestPath = path.join(targetGemini, PLATFORM_MANIFEST);
+  let raw;
+  try {
+    raw = await fs.readFile(manifestPath, "utf8");
+  } catch (err) {
+    if (err.code === "ENOENT" || err.code === "ENOTDIR") {
+      return null;
+    }
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      Array.isArray(parsed.files) &&
+      parsed.files.every((f) => typeof f === "string")
+    ) {
+      return new Set(parsed.files);
+    }
+  } catch {
+    // reported below
+  }
+  log(
+    `⚠️ [Sync] Ignoring malformed ${PLATFORM_MANIFEST}; no target-only entries will be pruned this run`,
+  );
+  return null;
+}
+
+/**
+ * Writes the list of files installed by this sync, so the next sync knows which entries it owns.
+ * @param {string} targetGemini
+ * @param {Array<string>} files - POSIX paths relative to the target .gemini
+ * @returns {Promise<void>}
+ */
+export async function writePlatformManifest(targetGemini, files) {
+  const content = { files: [...files].sort() };
+  await fs.writeFile(
+    path.join(targetGemini, PLATFORM_MANIFEST),
+    JSON.stringify(content, null, 2) + "\n",
+    "utf8",
+  );
+}
+
+/**
+ * Returns lstat for a path, or null when it does not exist.
+ * @param {string} p
+ * @returns {Promise<import('node:fs').Stats|null>}
+ */
+async function lstatOrNull(p) {
+  try {
+    return await fs.lstat(p);
+  } catch (err) {
+    if (err.code === "ENOENT" || err.code === "ENOTDIR") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Removes target entries whose type (directory vs. non-directory) differs from the source entry at
+ * the same path. `fs.cp` cannot overwrite a directory with a file or a file with a directory, so
+ * this runs before the copy. Local and transient entries are never touched.
+ * @param {string} sourceGemini
+ * @param {string} targetGemini
+ * @param {object} [options]
+ * @returns {Promise<Array<string>>} Removed paths relative to the target .gemini
+ */
+export async function pruneTypeConflicts(
+  sourceGemini,
+  targetGemini,
+  { dryRun = false, log = console.log } = {},
+) {
+  const removed = [];
+  const walk = async (rel) => {
+    const entries = await fs.readdir(
+      rel ? path.join(sourceGemini, rel) : sourceGemini,
+      { withFileTypes: true },
+    );
+    for (const entry of entries) {
+      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (isLocalOrExcluded(entryRel)) {
+        continue;
+      }
+      const targetStat = await lstatOrNull(path.join(targetGemini, entryRel));
+      if (!targetStat) {
+        continue;
+      }
+      const sourceIsDir = entry.isDirectory();
+      if (sourceIsDir !== targetStat.isDirectory()) {
+        const kind = sourceIsDir
+          ? "file replaced by directory"
+          : "directory replaced by file";
+        log(`🗑️ [Sync] Removing ${kind}: ${entryRel}`);
+        removed.push(entryRel);
+        if (!dryRun) {
+          await fs.rm(path.join(targetGemini, entryRel), {
+            recursive: true,
+            force: true,
+          });
+        }
+      } else if (sourceIsDir) {
+        await walk(entryRel);
+      }
+    }
+  };
+  await walk("");
+  return removed;
+}
+
+/**
  * Recursively prunes stale entries from targetGemini that no longer exist in sourceGemini.
+ * Only files listed in `managed` (the previous sync's manifest) are deleted; any other target-only
+ * file is owned by the downstream repository and kept. Directories left empty by pruning are removed.
  * Preserves local and transient entries (node_modules, tmp, .git, .env, *.log, .tmp-*).
+ * Type conflicts are handled by pruneTypeConflicts and skipped here.
  * @param {string} sourceGemini
  * @param {string} currentDir
  * @param {string} [relPrefix='']
  * @param {object} [options]
+ * @param {Set<string>|null} [options.managed=null] - Paths installed by the previous sync
+ * @returns {Promise<{pruned: Array<string>, kept: Array<string>}>}
  */
 export async function pruneStaleEntries(
   sourceGemini,
   currentDir,
   relPrefix = "",
-  { dryRun = false, log = console.log } = {},
+  {
+    dryRun = false,
+    log = console.log,
+    managed = null,
+    result = { pruned: [], kept: [] },
+  } = {},
 ) {
   let entries;
   try {
     entries = await fs.readdir(currentDir, { withFileTypes: true });
   } catch (err) {
     if (err.code === "ENOENT" || err.code === "ENOTDIR") {
-      return;
+      return result;
     }
     throw err;
   }
@@ -456,58 +659,67 @@ export async function pruneStaleEntries(
     }
 
     const targetEntryPath = path.join(currentDir, entry.name);
-    const sourceEntryPath = path.join(sourceGemini, entryRelPath);
+    const sourceStat = await lstatOrNull(path.join(sourceGemini, entryRelPath));
 
-    let sourceStat = null;
-    let sourceExists;
-    try {
-      sourceStat = await fs.stat(sourceEntryPath);
-      sourceExists = true;
-    } catch (err) {
-      if (err.code === "ENOENT" || err.code === "ENOTDIR") {
-        sourceExists = false;
-      } else {
-        throw err;
+    if (entry.isDirectory()) {
+      if (sourceStat && !sourceStat.isDirectory()) {
+        continue;
       }
+      await pruneStaleEntries(sourceGemini, targetEntryPath, entryRelPath, {
+        dryRun,
+        log,
+        managed,
+        result,
+      });
+      if (!sourceStat && !dryRun) {
+        await removeDirIfEmpty(targetEntryPath);
+      }
+      continue;
     }
 
-    if (!sourceExists) {
+    if (sourceStat) {
+      continue;
+    }
+
+    if (managed && managed.has(entryRelPath)) {
       log(`🗑️ [Sync] Pruning stale platform entry: ${entryRelPath}`);
+      result.pruned.push(entryRelPath);
       if (!dryRun) {
         await fs.rm(targetEntryPath, { recursive: true, force: true });
       }
-    } else if (entry.isDirectory()) {
-      if (sourceStat.isDirectory()) {
-        await pruneStaleEntries(sourceGemini, targetEntryPath, entryRelPath, {
-          dryRun,
-          log,
-        });
-      } else {
-        log(
-          `🗑️ [Sync] Pruning stale directory replaced by file: ${entryRelPath}`,
-        );
-        if (!dryRun) {
-          await fs.rm(targetEntryPath, { recursive: true, force: true });
-        }
-      }
-    } else if (sourceStat.isDirectory()) {
+    } else {
       log(
-        `🗑️ [Sync] Pruning stale file replaced by directory: ${entryRelPath}`,
+        `📌 [Sync] Keeping target-only entry not installed by a previous sync: ${entryRelPath}`,
       );
-      if (!dryRun) {
-        await fs.rm(targetEntryPath, { recursive: true, force: true });
-      }
+      result.kept.push(entryRelPath);
+    }
+  }
+  return result;
+}
+
+/**
+ * Removes a directory only when it is empty.
+ * @param {string} dir
+ * @returns {Promise<void>}
+ */
+async function removeDirIfEmpty(dir) {
+  try {
+    await fs.rmdir(dir);
+  } catch (err) {
+    if (!["ENOTEMPTY", "EEXIST", "ENOENT"].includes(err.code)) {
+      throw err;
     }
   }
 }
 
 /**
- * Copies source .gemini directory into target .gemini directory,
- * pruning stale entries, preserving local target .env, and excluding transient files.
+ * Copies source .gemini directory into target .gemini directory, removing type conflicts first,
+ * pruning stale platform files recorded in the previous manifest, preserving local target .env,
+ * downstream-owned files, and excluding transient files. Writes the new manifest afterwards.
  * @param {string} sourceGemini
  * @param {string} targetGemini
  * @param {object} [options]
- * @returns {Promise<{copied: boolean}>}
+ * @returns {Promise<{copied: boolean, pruned: Array<string>, kept: Array<string>, typeConflicts: Array<string>}>}
  */
 export async function copyGeminiDir(
   sourceGemini,
@@ -530,6 +742,14 @@ export async function copyGeminiDir(
     `📦 [Sync] Copying platform files from ${sourceGemini} to ${targetGemini}...`,
   );
 
+  const targetExists = await pathExists(targetGemini);
+  const managed = targetExists
+    ? await readPlatformManifest(targetGemini, { log })
+    : null;
+  const sourceFiles = await listSourceFiles(sourceGemini);
+  let typeConflicts = [];
+  let pruneRes = { pruned: [], kept: [] };
+
   if (!dryRun) {
     // Preserve local target .env over source defaults
     const targetEnvPath = path.join(targetGemini, ".env");
@@ -542,6 +762,12 @@ export async function copyGeminiDir(
 
     // Ensure target parent directory exists
     await fs.mkdir(targetGemini, { recursive: true });
+
+    // fs.cp cannot replace a directory with a file (or the reverse), so clear those first
+    typeConflicts = await pruneTypeConflicts(sourceGemini, targetGemini, {
+      dryRun: false,
+      log,
+    });
 
     await fs.cp(sourceGemini, targetGemini, {
       recursive: true,
@@ -556,25 +782,43 @@ export async function copyGeminiDir(
     });
 
     // Prune stale platform code from target only after copy succeeds
-    if (await pathExists(targetGemini)) {
-      await pruneStaleEntries(sourceGemini, targetGemini, "", {
-        dryRun: false,
-        log,
-      });
-    }
+    pruneRes = await pruneStaleEntries(sourceGemini, targetGemini, "", {
+      dryRun: false,
+      log,
+      managed,
+    });
 
     // Preserve local target .env over source defaults
     if (savedEnv !== null) {
       await fs.writeFile(targetEnvPath, savedEnv, "utf8");
     }
-  } else if (await pathExists(targetGemini)) {
-    await pruneStaleEntries(sourceGemini, targetGemini, "", {
+
+    await writePlatformManifest(targetGemini, sourceFiles);
+  } else if (targetExists) {
+    typeConflicts = await pruneTypeConflicts(sourceGemini, targetGemini, {
       dryRun: true,
       log,
     });
+    pruneRes = await pruneStaleEntries(sourceGemini, targetGemini, "", {
+      dryRun: true,
+      log,
+      managed,
+    });
   }
 
-  return { copied: true };
+  if (!managed && pruneRes.kept.length > 0) {
+    log(
+      `ℹ️ [Sync] No ${PLATFORM_MANIFEST} from a previous sync, so ${pruneRes.kept.length} target-only ` +
+        `entr${pruneRes.kept.length === 1 ? "y was" : "ies were"} kept. Remove any that are stale platform files by hand.`,
+    );
+  }
+
+  return {
+    copied: true,
+    pruned: pruneRes.pruned,
+    kept: pruneRes.kept,
+    typeConflicts,
+  };
 }
 
 /**
@@ -671,7 +915,64 @@ export async function ensurePlansDir(
 }
 
 /**
+ * Collects the targets declared in makefile text and, recursively, in the makefiles it includes
+ * (`include`, `-include`, `sinclude`). Include paths are resolved against the target root, as
+ * make does; paths that use variables or wildcards, and missing files, are skipped.
+ * @param {string} content - Makefile text
+ * @param {string} targetRoot - Directory make runs in
+ * @param {Set<string>} [seen] - Absolute makefile paths already read (cycle guard)
+ * @returns {Promise<Set<string>>}
+ */
+export async function collectMakeTargets(
+  content,
+  targetRoot,
+  seen = new Set(),
+) {
+  const targets = new Set();
+  // Parse existing target declarations matching unindented "^<target>:" lines
+  const targetRegex = /^([a-zA-Z0-9_-]+(?:[ \t]+[a-zA-Z0-9_-]+)*):/gm;
+  let match;
+  while ((match = targetRegex.exec(content)) !== null) {
+    for (const t of match[1].split(/\s+/).filter(Boolean)) {
+      targets.add(t);
+    }
+  }
+
+  const includeRegex = /^ *(?:-include|sinclude|include)[ \t]+([^#\n]+)/gm;
+  while ((match = includeRegex.exec(content)) !== null) {
+    for (const ref of match[1].trim().split(/\s+/)) {
+      if (!ref || /[$*?[]/.test(ref)) {
+        continue;
+      }
+      const includePath = path.resolve(targetRoot, ref);
+      if (seen.has(includePath)) {
+        continue;
+      }
+      seen.add(includePath);
+      let included;
+      try {
+        included = await fs.readFile(includePath, "utf8");
+      } catch (err) {
+        if (
+          err.code === "ENOENT" ||
+          err.code === "ENOTDIR" ||
+          err.code === "EISDIR"
+        ) {
+          continue;
+        }
+        throw err;
+      }
+      for (const t of await collectMakeTargets(included, targetRoot, seen)) {
+        targets.add(t);
+      }
+    }
+  }
+  return targets;
+}
+
+/**
  * Validates and remediates missing standard targets in GNUmakefile / Makefile.
+ * Targets defined in included makefiles count as present, so no overriding stub is appended.
  * @param {string} targetRoot
  * @param {object} [options]
  * @returns {Promise<{file: string, addedTargets: string[]}>}
@@ -698,16 +999,11 @@ export async function ensureMakefileTargets(
     content = "SHELL := /bin/bash\n\n";
   }
 
-  // Parse existing target declarations matching unindented "^<target>:" lines
-  const targetRegex = /^([a-zA-Z0-9_-]+(?:[ \t]+[a-zA-Z0-9_-]+)*):/gm;
-  const existingTargets = new Set();
-  let match;
-  while ((match = targetRegex.exec(content)) !== null) {
-    const targets = match[1].split(/\s+/).filter(Boolean);
-    for (const t of targets) {
-      existingTargets.add(t);
-    }
-  }
+  const existingTargets = await collectMakeTargets(
+    content,
+    targetRoot,
+    new Set([path.resolve(makefilePath)]),
+  );
 
   const missingTargets = REQUIRED_MAKE_TARGETS.filter(
     (t) => !existingTargets.has(t),
@@ -1576,7 +1872,7 @@ export async function updateGemini(options, deps = {}) {
     dryRun: options.dryRun,
     log,
   });
-  await copyGeminiDir(sourceGemini, targetGemini, {
+  const copyRes = await copyGeminiDir(sourceGemini, targetGemini, {
     dryRun: options.dryRun,
     log,
   });
@@ -1672,6 +1968,9 @@ export async function updateGemini(options, deps = {}) {
       target: targetRoot,
       cleaned,
       nestedGeminiRemoved: nestedRes.removed,
+      prunedEntries: copyRes.pruned,
+      keptUnmanagedEntries: copyRes.kept,
+      typeConflictsRemoved: copyRes.typeConflicts,
       productPaths: seededRes.seeded,
       productPathsSource: seededRes.source,
       agentsLinked: agentsRes.created,

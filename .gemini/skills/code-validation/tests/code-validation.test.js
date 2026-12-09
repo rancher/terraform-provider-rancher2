@@ -24,9 +24,11 @@ import {
 import { parseReviewArgs, runReview } from "../scripts/review.js";
 import {
   findSuiteTestFiles,
+  findTestFiles,
   parseTestArgs,
   runTest,
   SUPPORTED_MODES as TEST_MODES,
+  withIsolatedGitConfig,
 } from "../scripts/test.js";
 import {
   getRepoRoot,
@@ -1529,6 +1531,18 @@ test("code-validation skill - review.js and orchestrator CLI parsing", async (t)
     assert.strictEqual(helpOpts.help, true);
   });
 
+  await t.test("parseReviewArgs rejects positional arguments", () => {
+    assert.strictEqual(
+      parseReviewArgs(["5"]).error,
+      "Unexpected argument: '5'",
+    );
+    assert.strictEqual(
+      parseReviewArgs(["--review-loop", "extra"]).error,
+      "Unexpected argument: 'extra'",
+    );
+    assert.strictEqual(parseReviewArgs(["-u", "5"]).error, undefined);
+  });
+
   await t.test("parseReviewArgs parses flags and options", () => {
     const opts = parseReviewArgs([
       "--review-loop",
@@ -1887,6 +1901,122 @@ test("code-validation skill - downstream layout support", async (t) => {
   });
 
   await t.test(
+    "findTestFiles and findSuiteTestFiles return a deterministic sorted order",
+    async () => {
+      await withTempRepo(
+        {
+          ".gemini/skills/zeta/tests/z.test.js": "",
+          ".gemini/skills/alpha/tests/b.test.js": "",
+          ".gemini/skills/alpha/tests/a.test.js": "",
+          ".gemini/orchestrator/lib/m.test.js": "",
+        },
+        async (dir) => {
+          const found = await findTestFiles(path.join(dir, ".gemini/skills"));
+          assert.deepStrictEqual(found, [...found].sort());
+          assert.strictEqual(found.length, 3);
+          const suite = await findSuiteTestFiles("agent-scripts", dir);
+          assert.deepStrictEqual(
+            suite.map((p) => path.relative(dir, p)),
+            [
+              ".gemini/orchestrator/lib/m.test.js",
+              ".gemini/skills/alpha/tests/a.test.js",
+              ".gemini/skills/alpha/tests/b.test.js",
+              ".gemini/skills/zeta/tests/z.test.js",
+            ],
+          );
+        },
+      );
+    },
+  );
+
+  await t.test(
+    "withIsolatedGitConfig passes no override unless GIT_CONFIG_GLOBAL is /dev/null",
+    async () => {
+      const env = await withIsolatedGitConfig(async (e) => e, {
+        env: { GIT_CONFIG_GLOBAL: "/home/me/.gitconfig" },
+      });
+      assert.deepStrictEqual(env, {});
+    },
+  );
+
+  await t.test(
+    "withIsolatedGitConfig provides a writable temp .gitconfig and removes it afterwards",
+    async () => {
+      let seen;
+      const out = await withIsolatedGitConfig(
+        async (e) => {
+          seen = e.GIT_CONFIG_GLOBAL;
+          assert.match(path.basename(path.dirname(seen)), /^gemini-gitconfig-/);
+          await fs.appendFile(seen, "[user]\n\tname = test\n");
+          return "done";
+        },
+        { env: { GIT_CONFIG_GLOBAL: "/dev/null" } },
+      );
+      assert.strictEqual(out, "done");
+      await assert.rejects(fs.access(path.dirname(seen)));
+    },
+  );
+
+  await t.test(
+    "withIsolatedGitConfig removes the temp dir when the callback throws",
+    async () => {
+      let seen;
+      await assert.rejects(
+        withIsolatedGitConfig(
+          async (e) => {
+            seen = e.GIT_CONFIG_GLOBAL;
+            throw new Error("boom");
+          },
+          { env: { GIT_CONFIG_GLOBAL: "/dev/null" } },
+        ),
+        /boom/,
+      );
+      await assert.rejects(fs.access(path.dirname(seen)));
+    },
+  );
+
+  for (const suite of [
+    "agent-scripts",
+    "workflow-scripts",
+    "release-scripts",
+  ]) {
+    await t.test(
+      `${suite} isolates GIT_CONFIG_GLOBAL when it is /dev/null`,
+      async () => {
+        const files = {
+          "agent-scripts": ".gemini/orchestrator/a.test.js",
+          "workflow-scripts": ".github/workflows/scripts/w.test.js",
+          "release-scripts": "scripts/tests/r.test.js",
+        };
+        await withTempRepo({ [files[suite]]: "" }, async (dir) => {
+          const saved = process.env.GIT_CONFIG_GLOBAL;
+          process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+          let childEnv;
+          try {
+            await runTest({
+              mode: suite,
+              cwd: dir,
+              commandRunner: async (cmd, args, opts) => {
+                childEnv = opts.env;
+                await fs.access(opts.env.GIT_CONFIG_GLOBAL);
+                return { success: true, code: 0, stdout: "", stderr: "" };
+              },
+            });
+          } finally {
+            if (saved === undefined) {
+              delete process.env.GIT_CONFIG_GLOBAL;
+            } else {
+              process.env.GIT_CONFIG_GLOBAL = saved;
+            }
+          }
+          assert.notStrictEqual(childEnv.GIT_CONFIG_GLOBAL, "/dev/null");
+          await assert.rejects(fs.access(childEnv.GIT_CONFIG_GLOBAL));
+        });
+      },
+    );
+  }
+
+  await t.test(
     "release-scripts reports a clear error when no tests exist",
     async () => {
       await withTempRepo({}, async (dir) => {
@@ -2037,6 +2167,7 @@ test("code-validation skill - entry points", async (t) => {
       const realUrl = new URL(`file://${real}`).href;
       assert.strictEqual(isMainModule(realUrl, link), true);
       assert.strictEqual(isMainModule(realUrl, real), true);
+      assert.strictEqual(isMainModule(realUrl, path.join(tmp, "real")), true);
       assert.strictEqual(
         isMainModule(realUrl, path.join(tmp, "other.js")),
         false,

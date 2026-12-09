@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
-import { getOctokit, getRepoDetails } from "./auth.js";
+import {
+  getOctokit,
+  getRepoDetails,
+  isOptionLike,
+  isPrUrl,
+  parsePrTarget,
+} from "./auth.js";
 import { findPR } from "./find_pr.js";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Updates a pull request's title, body, and/or state.
@@ -69,104 +76,83 @@ export function parseUpdateArgs(args) {
     return {};
   }
 
-  const hasFlags = args.some(
-    (a) =>
-      a === "-t" ||
-      a === "--title" ||
-      a === "-b" ||
-      a === "--body" ||
-      a === "-F" ||
-      a === "--body-file" ||
-      a === "-s" ||
-      a === "--state" ||
-      a.startsWith("-t=") ||
-      a.startsWith("--title=") ||
-      a.startsWith("-b=") ||
-      a.startsWith("--body=") ||
-      a.startsWith("-F=") ||
-      a.startsWith("--body-file=") ||
-      a.startsWith("-s=") ||
-      a.startsWith("--state="),
+  const optionKeys = {
+    "-t": "title",
+    "--title": "title",
+    "-b": "body",
+    "--body": "body",
+    "-F": "bodyFile",
+    "--body-file": "bodyFile",
+    "-s": "state",
+    "--state": "state",
+  };
+  const optionName = (a) => (a.includes("=") ? a.slice(0, a.indexOf("=")) : a);
+
+  // Any option-like argument that is not a known flag is a typo (e.g. '--titel'); never post it as PR text.
+  const unknown = args.find(
+    (a) => isOptionLike(a) && !Object.hasOwn(optionKeys, optionName(a)),
   );
+  if (unknown) {
+    return { error: `Unknown option: ${optionName(unknown)}` };
+  }
+
+  const hasFlags = args.some((a) => Object.hasOwn(optionKeys, optionName(a)));
 
   if (hasFlags) {
+    const values = {};
     let prTarget = undefined;
-    let title = undefined;
-    let body = undefined;
-    let bodyFile = undefined;
-    let state = undefined;
 
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
-      if (a === "-t" || a === "--title") {
-        if (i + 1 < args.length) {
-          title = args[++i];
-        } else {
-          return { error: `Option '${a}' requires a value.` };
+      const opt = optionName(a);
+      if (Object.hasOwn(optionKeys, opt)) {
+        let val;
+        if (a.includes("=")) {
+          val = a.slice(a.indexOf("=") + 1);
+        } else if (i + 1 < args.length && !isOptionLike(args[i + 1])) {
+          val = args[++i];
         }
-      } else if (a.startsWith("-t=") || a.startsWith("--title=")) {
-        const val = a.slice(a.indexOf("=") + 1);
-        if (!val) {
-          const opt = a.slice(0, a.indexOf("="));
+        if (val === undefined || val === "") {
           return { error: `Option '${opt}' requires a value.` };
         }
-        title = val;
-      } else if (a === "-b" || a === "--body") {
-        if (i + 1 < args.length) {
-          body = args[++i];
-        } else {
-          return { error: `Option '${a}' requires a value.` };
-        }
-      } else if (a.startsWith("-b=") || a.startsWith("--body=")) {
-        const val = a.slice(a.indexOf("=") + 1);
-        if (!val) {
-          const opt = a.slice(0, a.indexOf("="));
-          return { error: `Option '${opt}' requires a value.` };
-        }
-        body = val;
-      } else if (a === "-F" || a === "--body-file") {
-        if (i + 1 < args.length) {
-          bodyFile = args[++i];
-        } else {
-          return { error: `Option '${a}' requires a value.` };
-        }
-      } else if (a.startsWith("-F=") || a.startsWith("--body-file=")) {
-        const val = a.slice(a.indexOf("=") + 1);
-        if (!val) {
-          const opt = a.slice(0, a.indexOf("="));
-          return { error: `Option '${opt}' requires a value.` };
-        }
-        bodyFile = val;
-      } else if (a === "-s" || a === "--state") {
-        if (i + 1 < args.length) {
-          state = args[++i];
-        } else {
-          return { error: `Option '${a}' requires a value.` };
-        }
-      } else if (a.startsWith("-s=") || a.startsWith("--state=")) {
-        const val = a.slice(a.indexOf("=") + 1);
-        if (!val) {
-          const opt = a.slice(0, a.indexOf("="));
-          return { error: `Option '${opt}' requires a value.` };
-        }
-        state = val;
-      } else if (!prTarget && !a.startsWith("-")) {
+        values[optionKeys[opt]] = val;
+      } else if (prTarget === undefined) {
         prTarget = a;
+      } else {
+        return { error: `Unexpected argument: ${a}` };
       }
     }
-    const result = { prTarget: prTarget || "current", title, body };
-    if (bodyFile !== undefined) {
-      result.bodyFile = bodyFile;
+
+    if (
+      values.state !== undefined &&
+      values.state !== "open" &&
+      values.state !== "closed"
+    ) {
+      return {
+        error: `Invalid state '${values.state}'. Expected 'open' or 'closed'.`,
+      };
     }
-    if (state !== undefined) {
-      result.state = state;
+    const targetError = validateUpdateTarget(prTarget);
+    if (targetError) {
+      return { error: targetError };
+    }
+
+    const result = {
+      prTarget: prTarget || "current",
+      title: values.title,
+      body: values.body,
+    };
+    if (values.bodyFile !== undefined) {
+      result.bodyFile = values.bodyFile;
+    }
+    if (values.state !== undefined) {
+      result.state = values.state;
     }
     return result;
   }
 
   const isNum = (v) =>
-    /^#?\d+$/.test(String(v || "").trim()) ||
-    /\/pull\/(\d+)/.test(String(v || ""));
+    /^#?\d+$/.test(String(v || "").trim()) || isPrUrl(String(v || ""));
 
   if (args.length === 1) {
     return { prTarget: "current", title: args[0], body: undefined };
@@ -174,16 +160,50 @@ export function parseUpdateArgs(args) {
 
   if (args.length === 2) {
     if (args[0] === "current" || isNum(args[0])) {
-      return { prTarget: args[0], title: args[1], body: undefined };
+      const targetError = validateUpdateTarget(args[0]);
+      return targetError
+        ? { error: targetError }
+        : { prTarget: args[0], title: args[1], body: undefined };
     }
     return { prTarget: "current", title: args[0], body: args[1] };
   }
 
+  const targetError = validateUpdateTarget(args[0]);
+  if (targetError) {
+    return { error: targetError };
+  }
   return {
     prTarget: args[0],
     title: args[1],
     body: args.slice(2).join(" "),
   };
+}
+
+/**
+ * Validates an update_pr target: 'current', a PR number ('42' or '#42'), a PR URL, or a branch name.
+ * @param {string|undefined} target - Candidate PR target
+ * @returns {string|null} An error message, or null when the target is acceptable
+ */
+function validateUpdateTarget(target) {
+  if (target === undefined || target === "current" || isPrUrl(target)) {
+    return null;
+  }
+  if (/^#?\d+$/.test(target.trim())) {
+    try {
+      parsePrTarget(target);
+      return null;
+    } catch (err) {
+      return err.message;
+    }
+  }
+  if (
+    target.trim() === "" ||
+    /^https?:\/\//i.test(target) ||
+    /\s/.test(target.trim())
+  ) {
+    return `Invalid PR target '${target}'. Expected a PR number, PR URL, branch name, or 'current'.`;
+  }
+  return null;
 }
 
 /**
@@ -204,6 +224,9 @@ Options:
   -F, --body-file <path>       Read pull request body from file
   -s, --state <open|closed>    Update pull request state ('open' or 'closed')
   -h, --help                   Show this help message
+
+Unknown options (e.g. a mistyped '--titel') are rejected instead of being written to the PR.
+A value that starts with '-' must use the '=' form (e.g. --title='-x: fix').
 
 Environment Variables:
   GH_REPO / GITHUB_REPOSITORY  Target repository in 'owner/repo' format (overrides git remote detection)
@@ -302,9 +325,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

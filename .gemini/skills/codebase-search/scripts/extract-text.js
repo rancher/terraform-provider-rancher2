@@ -9,6 +9,7 @@ import {
   truncateOutput,
   validateRepoPath,
 } from "./utils.js";
+import { isMainModule } from "./is-main-module.js";
 
 export const USAGE = `
 Usage: node extract-text.js <file_path> [options]
@@ -18,6 +19,8 @@ using rga-preproc, or from standard source/text files.
 
 Arguments:
   file_path                     Path to the file to inspect and extract text from
+
+Use "--" before a file path that starts with "-". Extra positional arguments are rejected.
 
 Options:
   -s, --start-line <num>        1-based line number to begin output from (default: 1)
@@ -49,7 +52,10 @@ export function parseExtractArgs(args = []) {
     help: false,
   };
 
-  if (args.includes("--json")) {
+  const optionsEnd = args.indexOf("--");
+  if (
+    (optionsEnd === -1 ? args : args.slice(0, optionsEnd)).includes("--json")
+  ) {
     options.json = true;
   }
 
@@ -57,6 +63,11 @@ export function parseExtractArgs(args = []) {
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
 
     if (arg === "-h" || arg === "--help") {
       options.help = true;
@@ -188,6 +199,10 @@ export function parseExtractArgs(args = []) {
     }
   }
 
+  if (positionals.length > 1) {
+    options.error = `Unexpected argument: '${positionals[1]}'`;
+    return options;
+  }
   if (positionals.length > 0) {
     options.filePath = positionals[0];
   }
@@ -333,8 +348,11 @@ export async function extractText(
     }
   }
 
+  // A trailing newline terminates the last line rather than starting an empty one.
   const allLines =
-    extractedContent.length === 0 ? [] : extractedContent.split("\n");
+    extractedContent.length === 0
+      ? []
+      : extractedContent.replace(/\n$/, "").split("\n");
   const totalLines = allLines.length;
 
   if (totalLines === 0) {
@@ -399,7 +417,7 @@ async function main() {
 
   if (options.help) {
     console.log(USAGE);
-    process.exit(0);
+    return;
   }
 
   if (options.error) {
@@ -408,7 +426,8 @@ async function main() {
     } else {
       console.error(`Error: ${options.error}\n\n${USAGE}`);
     }
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (!options.filePath) {
@@ -417,7 +436,8 @@ async function main() {
     } else {
       console.error("Error: File path is required.\n\n" + USAGE);
     }
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   try {
@@ -435,7 +455,8 @@ async function main() {
           `Error: ${result.error}${result.stderr ? `\nStderr: ${result.stderr}` : ""}`,
         );
       }
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
     if (options.json) {
@@ -455,7 +476,7 @@ async function main() {
           2,
         ),
       );
-      process.exit(0);
+      return;
     }
 
     console.log(result.text);
@@ -468,21 +489,16 @@ async function main() {
         `\n... [${remaining} additional lines in requested range truncated. Use -s / -e or --limit to inspect more]`,
       );
     }
-
-    process.exit(0);
   } catch (err) {
     if (options.json) {
       console.log(JSON.stringify({ error: err?.message || String(err) }));
     } else {
       console.error(`Error: ${err?.message || String(err)}`);
     }
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

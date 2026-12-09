@@ -2,6 +2,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Octokit } from "octokit";
+import { isMainModule } from "./is-main-module.js";
 
 export const sys = {
   execFileAsync: promisify(execFile),
@@ -394,6 +395,70 @@ export function parsePrTarget(target) {
 }
 
 /**
+ * Anchored GitHub pull request URL, capturing owner, repo, and PR number.
+ * Trailing path segments, query strings, and fragments (e.g. '/files', '#discussion_r1') are allowed.
+ */
+export const PR_URL_REGEX =
+  /^https?:\/\/(?:www\.)?github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#]\S*)?$/i;
+
+/**
+ * Parses a GitHub pull request URL.
+ * @param {string} value - Candidate URL
+ * @returns {{owner: string, repo: string, number: number}|null} Parsed URL parts, or null when not a PR URL
+ */
+export function parsePrUrl(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const match = value.trim().match(PR_URL_REGEX);
+  if (!match) {
+    return null;
+  }
+  const number = Number(match[3]);
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    return null;
+  }
+  return { owner: match[1], repo: match[2].replace(/\.git$/i, ""), number };
+}
+
+/**
+ * Reports whether a value is a GitHub pull request URL.
+ * @param {string} value - Candidate URL
+ * @returns {boolean}
+ */
+export function isPrUrl(value) {
+  return parsePrUrl(value) !== null;
+}
+
+/**
+ * Validates that a PR URL points at the expected repository and returns its PR number.
+ * Owner and repo are compared case-insensitively, as GitHub does.
+ * @param {string} url - GitHub pull request URL
+ * @param {string} owner - Expected repository owner
+ * @param {string} repo - Expected repository name
+ * @returns {number} The PR number from the URL
+ * @throws {Error} When the value is not a PR URL or points at a different repository
+ */
+export function assertPrUrlRepo(url, owner, repo) {
+  const parsed = parsePrUrl(url);
+  if (!parsed) {
+    throw new Error(
+      `Invalid PR URL '${url}'. Expected https://github.com/<owner>/<repo>/pull/<number>.`,
+    );
+  }
+  if (
+    String(parsed.owner).toLowerCase() !== String(owner).toLowerCase() ||
+    String(parsed.repo).toLowerCase() !== String(repo).toLowerCase()
+  ) {
+    throw new Error(
+      `PR URL '${url}' points at ${parsed.owner}/${parsed.repo}, but the target repository is ${owner}/${repo}. ` +
+        "Set GH_REPO to target that repository.",
+    );
+  }
+  return parsed.number;
+}
+
+/**
  * Prints help and usage information.
  */
 export function printHelp() {
@@ -432,9 +497,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

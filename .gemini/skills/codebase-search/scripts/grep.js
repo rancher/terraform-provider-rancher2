@@ -5,14 +5,20 @@ import {
   filterExcludedByAIExclude,
   getRepoRoot,
   isExcludedByAIExclude,
+  printWarnings,
   resolveSearchBinary,
   runCommand,
+  stderrWarnings,
+  stripDotSlash,
   truncateOutput,
   validateRepoPath,
 } from "./utils.js";
+import { isMainModule } from "./is-main-module.js";
 
 export const USAGE = `
 Usage: node grep.js <pattern> [path] [options]
+   or: node grep.js [options] -e <pattern> [path]
+   or: node grep.js [options] -- <pattern> [path]
 
 Search for patterns within file contents across code, text, documents (PDF, DOCX,
 EPUB), archives (ZIP, TAR, GZ), and databases (SQLite) using ripgrep-all (rga).
@@ -20,9 +26,12 @@ Replaces CLI commands like grep, egrep, fgrep, rg, rga, ag, and ack.
 
 Arguments:
   pattern                       Search pattern (regex or literal string)
-  path                          File or directory path to search (default: ".")
+  path                          File or directory path to search, relative to the
+                                repository root (default: ".", the repository root)
 
 Matching Options:
+  -e, --regexp <pattern>        Search pattern; use for patterns that start with '-'
+  --                            End of options: the next arguments are <pattern> [path]
   -i, --ignore-case             Case-insensitive search
   -s, --case-sensitive          Force case-sensitive search (default)
   -F, --fixed-strings           Treat pattern as a literal string, not a regex
@@ -60,6 +69,12 @@ Examples:
   node grep.js "ValidateConfig" -C 2 internal/provider/
   node grep.js -l "NewClient" -t go
   node grep.js "TODO" --json
+  node grep.js -e "--force" scripts/
+  node grep.js -F -- "-v" .gemini/
+
+Paths are always resolved against the repository root, not the current directory.
+If some files cannot be read (rg exit code 2) but others match, the matches are
+kept and the errors are reported as warnings ("warnings" in --json output).
 `.trim();
 
 /**
@@ -95,18 +110,56 @@ export function parseGrepArgs(args = []) {
     help: false,
   };
 
-  if (args.includes("--json")) {
-    options.json = true;
+  // Pre-scan for --json so early parse errors are reported as JSON. Stop at '--' and skip the
+  // verbatim -e/--regexp value, which may itself be '--json'.
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--") {
+      break;
+    }
+    if (args[i] === "-e" || args[i] === "--regexp") {
+      i++;
+      continue;
+    }
+    if (args[i] === "--json") {
+      options.json = true;
+    }
   }
 
   const positionals = [];
+  let patternFromFlag = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
 
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+
     if (arg === "-h" || arg === "--help") {
       options.help = true;
       return options;
+    }
+
+    if (arg === "-e" || arg === "--regexp" || arg.startsWith("--regexp=")) {
+      let val;
+      if (arg.includes("=")) {
+        val = arg.slice(arg.indexOf("=") + 1);
+      } else if (i + 1 < args.length) {
+        // The value is taken verbatim, so it may start with '-'
+        val = args[++i];
+      }
+      if (!val) {
+        options.error = `Option '${arg}' requires a value.`;
+        return options;
+      }
+      if (patternFromFlag) {
+        options.error = `Option '${arg}' may only be given once.`;
+        return options;
+      }
+      options.pattern = val;
+      patternFromFlag = true;
+      continue;
     }
 
     if (arg === "-i" || arg === "--ignore-case") {
@@ -399,14 +452,39 @@ export function parseGrepArgs(args = []) {
     }
   }
 
-  if (positionals.length > 0) {
-    options.pattern = positionals[0];
-    if (positionals.length > 1) {
-      options.searchPath = positionals[1];
-    }
+  const slots = patternFromFlag ? ["searchPath"] : ["pattern", "searchPath"];
+  if (positionals.length > slots.length) {
+    options.error = `Unexpected argument: '${positionals[slots.length]}'`;
+    return options;
   }
+  positionals.forEach((value, idx) => {
+    options[slots[idx]] = value;
+  });
 
   return options;
+}
+
+/**
+ * Removes `--` context separators that no longer sit between two groups of output lines,
+ * collapsing runs of separators left behind when excluded matches were dropped. Single pass.
+ * @param {Array<string>} lines
+ * @returns {Array<string>}
+ */
+export function collapseSeparators(lines) {
+  const out = [];
+  let pendingSeparator = false;
+  for (const line of lines) {
+    if (line === "--") {
+      pendingSeparator = out.length > 0;
+      continue;
+    }
+    if (pendingSeparator) {
+      out.push("--");
+      pendingSeparator = false;
+    }
+    out.push(line);
+  }
+  return out;
 }
 
 /**
@@ -645,6 +723,7 @@ export async function grepContent(
 
   const res = await runCmd(binary, args, { cwd: repoRoot });
 
+  let warnings = [];
   if (!res.success) {
     // Code 1 with empty stderr and empty stdout indicates a clean zero-match search
     if (res.code === 1 && !res.stderr?.trim()) {
@@ -655,19 +734,27 @@ export async function grepContent(
         rawOutput: "",
       };
     }
-    return {
-      matches: [],
-      total: 0,
-      truncated: false,
-      error:
-        res.stderr?.trim() || `Search process exited with code ${res.code}`,
-    };
+    // Code 2 means some error occurred (e.g. an unreadable file); keep any results found elsewhere
+    if (res.code === 2 && res.stdout?.trim()) {
+      warnings = stderrWarnings(res.stderr);
+    } else {
+      return {
+        matches: [],
+        total: 0,
+        truncated: false,
+        error:
+          res.stderr?.trim() || `Search process exited with code ${res.code}`,
+      };
+    }
   }
+  const withWarnings = (result) =>
+    warnings.length > 0 ? { ...result, warnings } : result;
 
   const rawLines = (res.stdout || "")
     .split("\n")
     .map((l) => l.trimEnd())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((l) => (relTarget === "." ? stripDotSlash(l) : l));
 
   let cleanLines;
   let sortedKnownFiles = [];
@@ -729,14 +816,7 @@ export async function grepContent(
       });
 
       // Filter out orphaned separator lines if all surrounding matches were excluded
-      cleanLines = cleanLines.filter((l, idx, arr) => {
-        if (l === "--") {
-          const hasPrev = arr.slice(0, idx).some((x) => x !== "--");
-          const hasNext = arr.slice(idx + 1).some((x) => x !== "--");
-          return hasPrev && hasNext;
-        }
-        return true;
-      });
+      cleanLines = collapseSeparators(cleanLines);
     }
   } catch (err) {
     return { matches: [], total: 0, truncated: false, error: err.message };
@@ -747,12 +827,12 @@ export async function grepContent(
   const total = cleanLines.length;
 
   if (total === 0) {
-    return {
+    return withWarnings({
       matches: [],
       total: 0,
       truncated: false,
       rawOutput: "",
-    };
+    });
   }
 
   const rawOutputText = cleanLines.join("\n");
@@ -846,12 +926,12 @@ export async function grepContent(
     }
   }
 
-  return {
+  return withWarnings({
     matches: options.json ? structuredMatches : slicedLines,
     total,
     truncated,
     rawOutput: trunc.text,
-  };
+  });
 }
 
 /**
@@ -862,7 +942,7 @@ async function main() {
 
   if (options.help) {
     console.log(USAGE);
-    process.exit(0);
+    return;
   }
 
   if (options.error) {
@@ -871,7 +951,8 @@ async function main() {
     } else {
       console.error(`Error: ${options.error}\n\n` + USAGE);
     }
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (!options.pattern) {
@@ -880,7 +961,8 @@ async function main() {
     } else {
       console.error("Error: Search pattern is required.\n\n" + USAGE);
     }
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   try {
@@ -892,7 +974,8 @@ async function main() {
       } else {
         console.error(`Error: ${result.error}`);
       }
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
     if (options.json) {
@@ -904,19 +987,22 @@ async function main() {
             total: result.total,
             truncated: result.truncated,
             matches: result.matches,
+            ...(result.warnings ? { warnings: result.warnings } : {}),
           },
           null,
           2,
         ),
       );
-      process.exit(0);
+      return;
     }
+
+    printWarnings(result.warnings);
 
     if (result.total === 0) {
       console.log(
         `No matches found for "${options.pattern}" in ${options.searchPath}`,
       );
-      process.exit(0);
+      return;
     }
 
     for (const line of result.matches) {
@@ -930,21 +1016,16 @@ async function main() {
     } else {
       console.log(`\nTotal matches: ${result.total}`);
     }
-
-    process.exit(0);
   } catch (err) {
     if (options.json) {
       console.log(JSON.stringify({ error: err?.message || String(err) }));
     } else {
       console.error(`Error: ${err?.message || String(err)}`);
     }
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

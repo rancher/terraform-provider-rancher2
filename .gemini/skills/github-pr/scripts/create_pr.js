@@ -7,6 +7,7 @@ import {
   isOptionLike,
   sys,
 } from "./auth.js";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Resolves the subject line of the most recent HEAD commit.
@@ -292,9 +293,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

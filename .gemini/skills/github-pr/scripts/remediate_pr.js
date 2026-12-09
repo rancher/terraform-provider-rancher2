@@ -10,6 +10,7 @@ import { hideResolvedCopilotReviews } from "./hide_copilot_review.js";
 import { readComments } from "./read_comments.js";
 import { replyComment } from "./reply-comment.js";
 import { resolveThread } from "./resolve_comment.js";
+import { isMainModule } from "./is-main-module.js";
 
 const WINDOWS_PATTERNS = [
   /\bpowershell\b/i,
@@ -420,9 +421,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

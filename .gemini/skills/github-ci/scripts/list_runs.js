@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 import { getCurrentBranch, getOctokit, getRepoDetails } from "./auth.js";
-import { isMainModule } from "./utils.js";
+import {
+  isMainModule,
+  RUN_API_CONCLUSIONS,
+  RUN_LIFECYCLE_STATUSES,
+} from "./utils.js";
 import { parseRunArgs } from "./find_failed_runs.js";
 
 /**
@@ -22,6 +26,22 @@ export async function listRuns({
   limit = 10,
   status,
 }) {
+  if (
+    status &&
+    !RUN_LIFECYCLE_STATUSES.has(status) &&
+    !RUN_API_CONCLUSIONS.has(status)
+  ) {
+    // The API rejects some conclusions (e.g. startup_failure) as a filter, so fetch completed runs
+    // and match the conclusion client-side.
+    return listRunsByConclusion({
+      octokit,
+      owner,
+      repo,
+      branch,
+      limit,
+      conclusion: status,
+    });
+  }
   const req = {
     owner,
     repo,
@@ -39,6 +59,42 @@ export async function listRuns({
 }
 
 /**
+ * Pages through completed runs (at most 15 pages) and keeps those with the given conclusion.
+ * @param {object} params
+ * @param {import('octokit').Octokit} params.octokit
+ * @param {string} params.owner
+ * @param {string} params.repo
+ * @param {string} [params.branch]
+ * @param {number} params.limit
+ * @param {string} params.conclusion
+ * @returns {Promise<Array>} Matching workflow runs
+ */
+async function listRunsByConclusion({
+  octokit,
+  owner,
+  repo,
+  branch,
+  limit,
+  conclusion,
+}) {
+  const matches = [];
+  const perPage = 100;
+  for (let page = 1; matches.length < limit && page <= 15; page++) {
+    const req = { owner, repo, status: "completed", per_page: perPage, page };
+    if (branch) {
+      req.branch = branch;
+    }
+    const { data } = await octokit.rest.actions.listWorkflowRunsForRepo(req);
+    const runs = data.workflow_runs || [];
+    matches.push(...runs.filter((r) => r.conclusion === conclusion));
+    if (runs.length < perPage) {
+      break;
+    }
+  }
+  return matches.slice(0, limit);
+}
+
+/**
  * Prints help and usage information.
  */
 export function printHelp() {
@@ -52,7 +108,8 @@ Arguments:
 Options:
   -b, --branch <name>          Filter workflow runs by branch
   -n, --limit <num>            Maximum number of runs to list (default: 10)
-  -s, --status <status>        Filter by run status (e.g. 'completed', 'in_progress', 'queued')
+  -s, --status <status>        Filter by run status or conclusion (e.g. 'completed', 'in_progress', 'failure');
+                               unknown values are rejected; 'startup_failure' is matched client-side
   -h, --help                   Show this help message
 
 Environment Variables:
@@ -67,7 +124,14 @@ async function main() {
     printHelp();
     process.exit(0);
   }
-  const { branchTarget, limit, status } = parseRunArgs(args);
+  let parsedArgs;
+  try {
+    parsedArgs = parseRunArgs(args);
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
+  const { branchTarget, limit, status } = parsedArgs;
 
   let branch;
   if (branchTarget === "all") {

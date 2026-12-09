@@ -3,10 +3,14 @@ import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
-import { isMainModule } from "./utils.js";
+import {
+  DEFAULT_FAILURE_PATTERN,
+  isMainModule,
+  requireOptionValue,
+  requirePositiveInt,
+} from "./utils.js";
 
-const DEFAULT_PATTERN =
-  /\b(error|fail|failure|exception|exit status|fatal|panic)\b/i;
+const DEFAULT_PATTERN = DEFAULT_FAILURE_PATTERN;
 
 const ANSI_REGEX = new RegExp(
   String.fromCharCode(27) + "\\[[0-9;]*[a-zA-Z]",
@@ -118,33 +122,41 @@ export async function searchLogs({
  * Supports:
  * - <logs_directory> [pattern]
  * - [-n limit] or [--limit limit] or [flag=limit]
+ * - `--` ends option parsing, so a pattern such as `'--- FAIL'` can follow it
+ * Limits must be positive integers, options require a value, and unknown flags
+ * or extra positional arguments are rejected.
  * @param {Array<string>} [args]
  * @returns {{logsDir?: string, pattern?: string, limit: number}}
  */
 export function parseSearchArgs(args = []) {
   let limit = 100;
-  let logsDir = undefined;
-  let pattern = undefined;
+  const positional = [];
+  let endOfOptions = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if ((a === "-n" || a === "--limit") && i + 1 < args.length) {
-      const parsed = parseInt(args[++i], 10);
-      if (!isNaN(parsed) && parsed > 0) {
-        limit = parsed;
-      }
+    if (endOfOptions) {
+      positional.push(a);
+    } else if (a === "--") {
+      endOfOptions = true;
+    } else if (a === "-n" || a === "--limit") {
+      limit = requirePositiveInt(a, requireOptionValue(args, i++));
     } else if (a.startsWith("-n=") || a.startsWith("--limit=")) {
-      const parsed = parseInt(a.slice(a.indexOf("=") + 1), 10);
-      if (!isNaN(parsed) && parsed > 0) {
-        limit = parsed;
-      }
-    } else if (!logsDir && !a.startsWith("-")) {
-      logsDir = a;
-    } else if (!pattern && !a.startsWith("-")) {
-      pattern = a;
+      const eq = a.indexOf("=");
+      limit = requirePositiveInt(a.slice(0, eq), a.slice(eq + 1));
+    } else if (a.startsWith("-") && a !== "-") {
+      throw new Error(
+        `Unknown option: ${a} (use -- before a pattern that starts with '-')`,
+      );
+    } else {
+      positional.push(a);
     }
   }
 
+  if (positional.length > 2) {
+    throw new Error(`Unexpected argument: ${positional[2]}`);
+  }
+  const [logsDir, pattern] = positional;
   return { logsDir, pattern, limit };
 }
 
@@ -152,14 +164,16 @@ export function parseSearchArgs(args = []) {
  * Prints help and usage information.
  */
 export function printHelp() {
-  console.log(`Usage: search_logs.js <logs_directory> [regex_pattern] [-n limit]
+  console.log(`Usage: search_logs.js [-n limit] [--] <logs_directory> [regex_pattern]
 
 Arguments:
   <logs_directory>    Path to directory containing downloaded log files
-  [regex_pattern]     Regex pattern to search for (default: error/fail/failure/exception/exit status/fatal/panic)
+  [regex_pattern]     Regex pattern to search for (default: error, fail(ed/ure), exception, fatal, panic,
+                      non-zero exit code/status, undefined, cannot find, timed out, ##[error])
 
 Options:
   -n, --limit <num>   Maximum number of matching lines to display (default: 100)
+  --                  End of options; use before a pattern that starts with '-' (e.g. -- dir '--- FAIL')
   -h, --help          Show this help message
 `);
 }
@@ -170,11 +184,18 @@ async function main() {
     printHelp();
     process.exit(0);
   }
-  const { logsDir, pattern: customPattern, limit } = parseSearchArgs(args);
+  let parsedArgs;
+  try {
+    parsedArgs = parseSearchArgs(args);
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
+  const { logsDir, pattern: customPattern, limit } = parsedArgs;
 
   if (!logsDir) {
     console.error(
-      "Usage: search_logs.js <logs_directory> [regex_pattern] [-n limit]",
+      "Usage: search_logs.js [-n limit] [--] <logs_directory> [regex_pattern]",
     );
     process.exit(1);
   }
