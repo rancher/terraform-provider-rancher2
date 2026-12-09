@@ -281,6 +281,22 @@ export async function getRepoRoot() {
 }
 
 /**
+ * Resolves the platform scratch directory (`<repo>/.gemini/tmp`) for a repo root.
+ * Guards against a root that already points at the `.gemini` directory itself
+ * (for example when tooling runs with cwd inside `.gemini/`), which would
+ * otherwise create a nested `.gemini/.gemini/tmp` tree.
+ * @param {string} root Repository root (or the `.gemini` directory itself)
+ * @returns {string}
+ */
+export function getGeminiTmpDir(root) {
+  const resolved = path.resolve(root || process.cwd());
+  if (path.basename(resolved) === ".gemini") {
+    return path.join(resolved, "tmp");
+  }
+  return path.join(resolved, ".gemini", "tmp");
+}
+
+/**
  * Checks if a file exists.
  * @param {string} filePath
  * @returns {Promise<boolean>}

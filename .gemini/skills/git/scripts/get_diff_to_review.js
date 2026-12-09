@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { simpleGit } from "simple-git";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Parses command-line arguments for get_diff_to_review.js.
@@ -216,9 +217,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

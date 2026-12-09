@@ -6,12 +6,16 @@
   "private": true,
   "scripts": {
     "test": "node --test \"orchestrator/lib/**/*.test.js\" \"hooks/**/*.test.js\" \"skills/**/tests/**/*.test.js\"",
-    "setup": "node orchestrator/install-sdk.js"
+    "setup": "node orchestrator/install-sdk.js",
+    "update": "node orchestrator/gemini-dir-update.js"
   },
   "dependencies": {
     "@google/gemini-cli-core": "0.60.0",
     "@iarna/toml": "^2.2.5",
+    "commander": "^15.1.0",
+    "glob-to-regexp": "^0.4.1",
     "octokit": "^5.0.5",
+    "prettier": "^3.5.3",
     "simple-git": "^4.0.2",
     "zod": "^3.25.76",
     "zod-to-json-schema": "^3.25.1"

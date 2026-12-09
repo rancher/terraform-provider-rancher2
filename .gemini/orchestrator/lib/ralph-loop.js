@@ -10,6 +10,7 @@ import { stripDiffMetadata } from "./git-release.js";
 import { runQAPipeline } from "./qa-runner.js";
 import {
   exists,
+  getGeminiTmpDir,
   getRepoRoot,
   loadWorkspaceSkillsContext,
   parseJSONFromText,
@@ -102,6 +103,8 @@ export async function captureGitState({
   repoRoot = null,
   planPath = null,
   stageBeforeIteration = true,
+  stagedOnly = false,
+  scopedFiles = null,
   execFn = null,
   maxFileSizeBytes = 30 * 1024,
   maxTotalContextBytes = 150 * 1024,
@@ -120,12 +123,17 @@ export async function captureGitState({
     });
   }
 
+  const fileArgs =
+    scopedFiles && Array.isArray(scopedFiles) && scopedFiles.length > 0
+      ? ["--", ...scopedFiles]
+      : [];
+
   // 1. Get git porcelain status
   let status;
   try {
     const { stdout } = await runner(
       "git",
-      ["-c", "core.quotepath=false", "status", "--porcelain"],
+      ["-c", "core.quotepath=false", "status", "--porcelain", ...fileArgs],
       {
         cwd: root,
         maxBuffer: 10 * 1024 * 1024,
@@ -139,22 +147,24 @@ export async function captureGitState({
 
   // 2. Get git diff
   let diff;
+  const baseDiffArgs = [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-color",
+  ];
+  if (stagedOnly) {
+    baseDiffArgs.push("--cached");
+  } else {
+    baseDiffArgs.push("HEAD");
+  }
+
   try {
-    const { stdout } = await runner(
-      "git",
-      [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        "HEAD",
-      ],
-      {
-        cwd: root,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    );
+    const { stdout } = await runner("git", [...baseDiffArgs, ...fileArgs], {
+      cwd: root,
+      maxBuffer: 10 * 1024 * 1024,
+    });
     diff = stdout;
   } catch {
     // If HEAD is unborn or error occurs, fallback to diff against the index (--cached)
@@ -168,6 +178,7 @@ export async function captureGitState({
           "--no-ext-diff",
           "--no-color",
           "--cached",
+          ...fileArgs,
         ],
         {
           cwd: root,
@@ -191,6 +202,7 @@ export async function captureGitState({
             "--no-color",
             "--cached",
             GIT_EMPTY_TREE_HASH,
+            ...fileArgs,
           ],
           {
             cwd: root,
@@ -219,7 +231,7 @@ export async function captureGitState({
   const maxDiffInlineChars = 50 * 1024;
   let promptDiff = diff;
   if (diff && diff.length > maxDiffInlineChars) {
-    const tmpDir = path.join(root, ".gemini/tmp");
+    const tmpDir = getGeminiTmpDir(root);
     const artifactPath = path.join(tmpDir, "staged-review.diff");
     try {
       await fs.mkdir(tmpDir, { recursive: true });
@@ -251,23 +263,25 @@ export async function captureGitState({
 
   // 4. Retrieve modified file paths
   let changedFiles;
+  const baseNameArgs = [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-color",
+    "--name-only",
+  ];
+  if (stagedOnly) {
+    baseNameArgs.push("--cached");
+  } else {
+    baseNameArgs.push("HEAD");
+  }
+
   try {
-    const { stdout } = await runner(
-      "git",
-      [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        "--name-only",
-        "HEAD",
-      ],
-      {
-        cwd: root,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    );
+    const { stdout } = await runner("git", [...baseNameArgs, ...fileArgs], {
+      cwd: root,
+      maxBuffer: 10 * 1024 * 1024,
+    });
     changedFiles = stdout
       .split("\n")
       .map((f) => f.trim())
@@ -285,6 +299,7 @@ export async function captureGitState({
           "--no-color",
           "--name-only",
           "--cached",
+          ...fileArgs,
         ],
         {
           cwd: root,
@@ -309,6 +324,7 @@ export async function captureGitState({
             "--name-only",
             "--cached",
             GIT_EMPTY_TREE_HASH,
+            ...fileArgs,
           ],
           {
             cwd: root,
@@ -539,7 +555,7 @@ export async function formatValidationSpillover(
   }
 
   const root = repoRoot || (await getRepoRoot());
-  const tmpDir = path.join(root, ".gemini/tmp");
+  const tmpDir = getGeminiTmpDir(root);
 
   const spilloverField = async (val, filename) => {
     if (!val) {
@@ -710,7 +726,7 @@ ${lastValidation.stderr || lastValidation.error || "(no stderr)"}
 
 Please review the staged code and the current plan (in plans/current.md), then implement any suggestions or fixes you have that are within the scope of the plan.
 
-On your first turn, call update_topic with a descriptive "title" and "summary" (e.g. title: "Ralph Review Loop - Iteration ${iteration}", summary: "Review staged code and active plan, implement surgical improvements, and verify tests/linters").
+On your first turn, call update_topic with a descriptive "title", "summary", and a granular "strategic_intent" (e.g. title: "Ralph Review Loop - Iteration ${iteration}", summary: "Review staged code and active plan, implement surgical improvements, and verify tests/linters", strategic_intent: "Inspect the staged diff for the first file needing improvement"). Update the topic with a new "strategic_intent" whenever your concrete objective changes.
 ${validationBlock}
 Instructions & Constraints:
 - Do NOT enter plan mode (do not call enter_plan_mode).
@@ -915,7 +931,7 @@ ${suggestionsText}
 </suggestions>
 ${validationBlock}
 Instructions & Constraints:
-- On your first turn, call update_topic with a descriptive "title" and "summary" (e.g. title: "Implement Review Suggestions - Iteration ${iteration}", summary: "Implement critical and medium suggestions from review, update plan, and verify tests/linters").
+- On your first turn, call update_topic with a descriptive "title", "summary", and a granular "strategic_intent" (e.g. title: "Implement Review Suggestions - Iteration ${iteration}", summary: "Implement critical and medium suggestions from review, update plan, and verify tests/linters", strategic_intent: "Implement suggestion 1 in the affected file"). Update the topic with a new "strategic_intent" whenever your concrete objective changes.
 - Since there are critical and/or medium suggestions, you must implement ALL suggestions that are within scope of the plan.
 - You have access to GrepSearch (and grep_search) to search across workspace file contents.
 - Do NOT enter plan mode (do not call enter_plan_mode).
@@ -1210,7 +1226,7 @@ ${formattedRemaining}
 </remaining_suggestions>
 ${validationBlock}
 Instructions & Constraints:
-- On your first turn, call update_topic with a descriptive "title" and "summary" (e.g. title: "Implement Suggestions ${currentSuggestionIndex}-${Math.min(currentSuggestionIndex + 2, totalSuggestions)}/${totalSuggestions}").
+- On your first turn, call update_topic with a descriptive "title", "summary", and a granular "strategic_intent" (e.g. title: "Implement Suggestions ${currentSuggestionIndex}-${Math.min(currentSuggestionIndex + 2, totalSuggestions)}/${totalSuggestions}", strategic_intent: "Implement suggestion ${currentSuggestionIndex} in the affected file"). Update the topic with a new "strategic_intent" whenever your concrete objective changes.
 - You may implement UP TO 3 SUGGESTIONS in this single turn if they are related or straightforward. Do not overwhelm the turn budget.
 - Focus surgically on those suggestions and keep changes minimal and precise.
 - You have access to GrepSearch (and grep_search) to search across workspace file contents.
@@ -2300,6 +2316,7 @@ export async function runReviewRalphLoop(options = {}) {
     logger: inputLogger = console.log,
     maxIterations = 15,
     maxTurnsPerSession = 20,
+    implementationCaptureState = null,
     ...restOptions
   } = options;
 
@@ -2461,7 +2478,10 @@ export async function runReviewRalphLoop(options = {}) {
       repoRoot: root,
       planPath: resolvedPlanPath,
       skillsContext,
-      captureState: restOptions.captureState || captureGitState,
+      captureState:
+        implementationCaptureState ||
+        restOptions.captureState ||
+        captureGitState,
       detectChange: restOptions.detectChange,
       stageFn: stageFn || restOptions.stageFn,
       rl,

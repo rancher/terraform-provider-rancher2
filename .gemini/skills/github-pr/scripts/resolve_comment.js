@@ -1,7 +1,16 @@
 #!/usr/bin/env node
-import { getCurrentPRNumber, getOctokit, getRepoDetails } from "./auth.js";
+import {
+  assertPrUrlRepo,
+  getCurrentPRNumber,
+  getOctokit,
+  getRepoDetails,
+  isOptionLike,
+  isPrUrl,
+  parsePrUrl,
+} from "./auth.js";
 import { findPR } from "./find_pr.js";
 import { readComments } from "./read_comments.js";
+import { isMainModule } from "./is-main-module.js";
 
 const RESOLVE_THREAD_MUTATION = `
 mutation($threadId: ID!) {
@@ -127,36 +136,87 @@ export async function resolveThread({
  * Supports:
  * - <thread_id_or_comment_id> [pr_number] [--unresolve]
  * - [pr_number_or_current] <thread_id_or_comment_id> [--unresolve]
+ * - -p <pr_target> <thread_id_or_comment_id> [--unresolve]
+ * Unknown options (e.g. a mistyped '--unresolved'), options without a value, and extra arguments
+ * return `{ error }` so a typo can never perform the opposite action. When the PR comes from a URL,
+ * `prUrl` is returned so the caller can check that the URL belongs to the target repository.
+ * `-p current` sets `pinCurrent` so the caller uses the current branch PR instead of the comment owner.
  * @param {Array<string>} args
- * @returns {{threadId?: string|number, prNumber?: number, prTarget?: string, unresolve: boolean}}
+ * @returns {{threadId?: string|number, prNumber?: number, prTarget?: string, prUrl?: string, unresolve: boolean,
+ *   pinCurrent?: boolean, error?: string}}
  */
 export function parseResolveArgs(args = []) {
+  const state = {};
+  const result = parseResolveArgsInner(args, state);
+  if (
+    !result.error &&
+    result.prNumber !== undefined &&
+    !(Number.isSafeInteger(result.prNumber) && result.prNumber > 0)
+  ) {
+    // '#0' would otherwise fall through to comment-owner or current-branch lookup
+    return {
+      error: "The PR number must be a positive integer.",
+      unresolve: result.unresolve,
+    };
+  }
+  if (!result.error && state.prUrl !== undefined) {
+    result.prUrl = state.prUrl;
+  }
+  if (!result.error && state.pinCurrent) {
+    result.pinCurrent = true;
+  }
+  return result;
+}
+
+function parseResolveArgsInner(args, state) {
   if (!args || args.length === 0) {
     return { unresolve: false };
   }
   const unresolve = args.includes("--unresolve");
   const cleanArgs = args.filter((a) => a !== "--unresolve");
 
-  const isUrl = (v) => /\/pull\/(\d+)/.test(String(v || ""));
+  const unknown = cleanArgs.find(
+    (a) => isOptionLike(a) && a !== "-p" && a !== "--pr",
+  );
+  if (unknown) {
+    return { error: `Unknown option: ${unknown}`, unresolve };
+  }
+
+  const isUrl = (v) => isPrUrl(String(v || ""));
   const isNum = (v) => /^#?\d+$/.test(String(v || "").trim()) || isUrl(v);
   const toNum = (v) => {
-    const s = String(v).trim();
-    const urlMatch = s.match(/\/pull\/(\d+)/);
-    if (urlMatch) {
-      return parseInt(urlMatch[1], 10);
+    const parsed = parsePrUrl(String(v));
+    if (parsed) {
+      state.prUrl = String(v).trim();
+      return parsed.number;
     }
-    return parseInt(s.replace(/^#/, ""), 10);
+    return parseInt(String(v).trim().replace(/^#/, ""), 10);
   };
 
   let prNumber;
   let prTarget;
 
   const prIndex = cleanArgs.findIndex((a) => a === "-p" || a === "--pr");
-  if (prIndex !== -1 && prIndex + 1 < cleanArgs.length) {
+  if (prIndex !== -1) {
     const rawPr = cleanArgs[prIndex + 1];
+    if (rawPr === undefined || rawPr.trim() === "" || isOptionLike(rawPr)) {
+      return {
+        error: `Option '${cleanArgs[prIndex]}' requires a value.`,
+        unresolve,
+      };
+    }
     prTarget = rawPr;
     prNumber = isNum(rawPr) ? toNum(rawPr) : undefined;
+    state.pinCurrent = rawPr.trim() === "current";
     cleanArgs.splice(prIndex, 2);
+  }
+
+  const maxPositionals = prTarget !== undefined ? 1 : 2;
+  if (cleanArgs.length > maxPositionals) {
+    return {
+      error: `Unexpected argument: ${cleanArgs[maxPositionals]}`,
+      unresolve,
+    };
   }
 
   if (prTarget !== undefined) {
@@ -308,9 +368,13 @@ Arguments:
   pr_number                    PR number or URL (required when resolving by numeric comment ID)
 
 Options:
-  -p, --pr <pr_target>         Target PR number, URL, or 'current' (unambiguous)
+  -p, --pr <pr_target>         Target PR number, URL, branch, or 'current' (unambiguous; '-p current'
+                               uses the current branch PR instead of the PR that owns the comment)
   --unresolve                  Unresolve the review thread instead of resolving it
   -h, --help                   Show this help message
+
+Unknown options (e.g. '--unresolved' or '-u') and extra arguments are rejected.
+A PR URL must point at the target repository. An explicit PR target that cannot be resolved is an error.
 
 Environment Variables:
   GH_REPO / GITHUB_REPOSITORY  Target repository in 'owner/repo' format (overrides git remote detection)
@@ -329,8 +393,16 @@ async function main() {
     threadId,
     prNumber: parsedPr,
     prTarget,
+    prUrl,
+    pinCurrent,
     unresolve,
+    error: parseError,
   } = parseResolveArgs(args);
+
+  if (parseError) {
+    console.error(`❌ Error: ${parseError}`);
+    process.exit(1);
+  }
 
   if (!threadId) {
     console.error(
@@ -347,39 +419,61 @@ async function main() {
   let repo;
   let prNumber = parsedPr;
 
-  if (/^#?\d+$/.test(String(threadId))) {
-    const details = await getRepoDetails();
-    owner = details.owner;
-    repo = details.repo;
-    if (!prNumber && prTarget && prTarget !== "current") {
-      try {
-        const pr = await findPR({ octokit, owner, repo, target: prTarget });
-        prNumber = pr?.number;
-      } catch {
-        // Fall back to current branch or comment lookup
+  const isNumericComment = /^#?\d+$/.test(String(threadId));
+  // Any explicit target (including for a PRRT_ thread ID) must resolve, or the command fails
+  const explicitTarget =
+    pinCurrent || Boolean(!prNumber && prTarget && prTarget !== "current");
+  if (isNumericComment || prUrl || explicitTarget) {
+    try {
+      const details = await getRepoDetails();
+      owner = details.owner;
+      repo = details.repo;
+      if (prUrl) {
+        assertPrUrlRepo(prUrl, owner, repo);
       }
+      if (pinCurrent) {
+        // An explicit '-p current' pins the current branch PR; never redirect to the comment's owner
+        prNumber = await getCurrentPRNumber(octokit, { owner, repo });
+        if (!prNumber) {
+          throw new Error(
+            "No open PR found for the current branch ('-p current').",
+          );
+        }
+      } else if (!prNumber && prTarget && prTarget !== "current") {
+        // An explicit PR target that cannot be resolved is an error, never a silent fallback
+        const pr = await findPR({ octokit, owner, repo, target: prTarget });
+        if (!pr?.number) {
+          throw new Error(`Could not resolve PR target '${prTarget}'.`);
+        }
+        prNumber = pr.number;
+      }
+    } catch (err) {
+      console.error(`❌ Error: ${err.message}`);
+      process.exit(1);
+    }
+  }
+
+  if (isNumericComment && !prNumber) {
+    // Prefer the PR that owns the comment over the current branch PR
+    const numericCommentId = parseInt(String(threadId).replace(/^#/, ""), 10);
+    try {
+      const { data: comment } = await octokit.rest.pulls.getReviewComment({
+        owner,
+        repo,
+        comment_id: numericCommentId,
+      });
+      if (comment.pull_request_url) {
+        const parts = comment.pull_request_url.split("/");
+        const extractedPr = parseInt(parts[parts.length - 1], 10);
+        if (!isNaN(extractedPr)) {
+          prNumber = extractedPr;
+        }
+      }
+    } catch {
+      // Not a review comment in this repository; fall back to the current branch PR
     }
     if (!prNumber) {
       prNumber = await getCurrentPRNumber(octokit, { owner, repo });
-    }
-    if (!prNumber) {
-      const numericCommentId = parseInt(String(threadId).replace(/^#/, ""), 10);
-      try {
-        const { data: comment } = await octokit.rest.pulls.getReviewComment({
-          owner,
-          repo,
-          comment_id: numericCommentId,
-        });
-        if (comment.pull_request_url) {
-          const parts = comment.pull_request_url.split("/");
-          const extractedPr = parseInt(parts[parts.length - 1], 10);
-          if (!isNaN(extractedPr)) {
-            prNumber = extractedPr;
-          }
-        }
-      } catch {
-        // Ignore fallback failure
-      }
     }
   }
 
@@ -402,9 +496,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

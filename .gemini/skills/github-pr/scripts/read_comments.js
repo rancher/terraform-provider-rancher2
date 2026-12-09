@@ -1,6 +1,12 @@
 #!/usr/bin/env node
-import { getOctokit, getRepoDetails } from "./auth.js";
+import {
+  assertPrUrlRepo,
+  getOctokit,
+  getRepoDetails,
+  isOptionLike,
+} from "./auth.js";
 import { findPR } from "./find_pr.js";
+import { isMainModule } from "./is-main-module.js";
 
 const REVIEW_THREADS_QUERY = `
 query($owner: String!, $repo: String!, $prNumber: Int!, $threadCursor: String) {
@@ -63,6 +69,24 @@ query($threadId: ID!, $commentCursor: String) {
 `;
 
 /**
+ * Reports whether a GraphQL error is an authentication or permission failure.
+ * @param {any} err - Error thrown by octokit.graphql
+ * @returns {boolean}
+ */
+export function isGraphqlAuthError(err) {
+  if (!err) {
+    return false;
+  }
+  if (err.status === 401 || err.status === 403) {
+    return true;
+  }
+  const errors = Array.isArray(err.errors) ? err.errors : [];
+  return errors.some(
+    (e) => e?.type === "FORBIDDEN" || e?.type === "UNAUTHORIZED",
+  );
+}
+
+/**
  * Reads all conversation and review comments for a PR.
  * @param {object} params
  * @param {import('octokit').Octokit} params.octokit
@@ -81,9 +105,9 @@ export async function readComments({
 }) {
   let numericPrNumber = prNumber;
   if (typeof prNumber === "string") {
-    const urlMatch = prNumber.match(/\/pull\/(\d+)/);
-    if (urlMatch) {
-      numericPrNumber = parseInt(urlMatch[1], 10);
+    if (/^https?:\/\//i.test(prNumber.trim())) {
+      // Anchored match that also rejects a URL from another repository
+      numericPrNumber = assertPrUrlRepo(prNumber.trim(), owner, repo);
     } else {
       numericPrNumber = parseInt(prNumber.replace(/^#/, ""), 10);
     }
@@ -156,7 +180,16 @@ export async function readComments({
     }
 
     reviewThreads.push(...gqlThreads);
-  } catch {
+  } catch (err) {
+    // Authentication and permission failures must surface instead of silently degrading to REST
+    if (isGraphqlAuthError(err)) {
+      throw err;
+    }
+    const reason = err?.message ? err.message.split("\n")[0] : "unknown error";
+    console.error(
+      `⚠️ GraphQL review thread query failed (${reason}); falling back to REST: threads are not resolvable ` +
+        "and resolution status is unknown (every thread is reported as unresolved).",
+    );
     // If GraphQL query fails, reset collection and fallback to REST review comments
     reviewThreads.length = 0;
     const restReviewComments = octokit.paginate
@@ -213,6 +246,10 @@ Options:
   --json        Output the results as JSON
   -h, --help    Show this help message
 
+Unknown options and more than one PR target are rejected. A PR URL must point at the target repository.
+If the GraphQL thread query fails (other than an auth error, which is fatal), a warning is printed and
+REST comments are shown without thread IDs or resolution status.
+
 Environment Variables:
   GH_REPO / GITHUB_REPOSITORY  Target repository in 'owner/repo' format (overrides git remote detection)
   GITHUB_TOKEN / GH_TOKEN      GitHub authentication token (falls back to 'gh auth token')
@@ -226,9 +263,20 @@ async function main() {
     process.exit(0);
   }
 
+  const unknown = args.find(
+    (a) => isOptionLike(a) && a !== "--unresolved" && a !== "--json",
+  );
+  if (unknown) {
+    console.error(`❌ Error: Unknown option: ${unknown}`);
+    process.exit(1);
+  }
   const unresolvedOnly = args.includes("--unresolved");
   const jsonOutput = args.includes("--json");
-  const targetArgs = args.filter((a) => !a.startsWith("-"));
+  const targetArgs = args.filter((a) => a !== "--unresolved" && a !== "--json");
+  if (targetArgs.length > 1) {
+    console.error(`❌ Error: Unexpected argument: ${targetArgs[1]}`);
+    process.exit(1);
+  }
   const argTarget = targetArgs[0];
 
   const { owner, repo } = await getRepoDetails();
@@ -326,9 +374,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }
