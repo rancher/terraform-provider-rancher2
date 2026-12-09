@@ -129,6 +129,7 @@ test("buildReviewPrompt formatting and feedback injection", async (t) => {
         ),
       );
       assert.ok(!prompt.includes("<validation_failure>"));
+      assert.ok(prompt.includes('and a granular "strategic_intent"'));
     },
   );
 
@@ -1556,7 +1557,7 @@ test("multi-agent prompts and suggestion parsing", async (t) => {
       assert.ok(prompt.includes("1. [critical] Fix leak"));
       assert.ok(
         prompt.includes(
-          'call update_topic with a descriptive "title" and "summary"',
+          'call update_topic with a descriptive "title", "summary", and a granular "strategic_intent"',
         ),
       );
       assert.ok(
@@ -1587,7 +1588,11 @@ test("multi-agent prompts and suggestion parsing", async (t) => {
           "CRITICAL PLAN INTEGRITY RULE: Do NOT overwrite or wipe 'plans/current.md'",
         ),
       );
-      assert.ok(!prompt.includes('"strategic_intent"'));
+      assert.ok(
+        prompt.includes(
+          'strategic_intent: "Implement suggestion 1 in the affected file"',
+        ),
+      );
       assert.ok(
         prompt.includes(
           "⚠️ PREVIOUS VALIDATION FAILURE (Deterministic Backpressure):",
@@ -3132,6 +3137,11 @@ Validate nil pointer before lookup.
         ),
       );
       assert.ok(prompt.includes("WHICH suggestions were implemented"));
+      assert.ok(
+        prompt.includes(
+          'strategic_intent: "Implement suggestion 1 in the affected file"',
+        ),
+      );
     },
   );
 

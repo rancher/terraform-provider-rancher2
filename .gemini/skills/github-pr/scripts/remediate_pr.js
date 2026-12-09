@@ -1,5 +1,11 @@
 #!/usr/bin/env node
-import { getCurrentPRNumber, getOctokit, getRepoDetails } from "./auth.js";
+import {
+  getCurrentPRNumber,
+  getOctokit,
+  getRepoDetails,
+  isOptionLike,
+  parsePrTarget,
+} from "./auth.js";
 import { hideResolvedCopilotReviews } from "./hide_copilot_review.js";
 import { readComments } from "./read_comments.js";
 import { replyComment } from "./reply-comment.js";
@@ -170,7 +176,8 @@ export async function closeThread({
  *   json?: boolean,
  *   close?: string,
  *   message?: string,
- *   help?: boolean
+ *   help?: boolean,
+ *   error?: string
  * }}
  */
 export function parseRemediateArgs(args = []) {
@@ -179,6 +186,7 @@ export function parseRemediateArgs(args = []) {
   }
 
   const result = { prTarget: "current" };
+  let targetSeen = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -188,22 +196,57 @@ export function parseRemediateArgs(args = []) {
     } else if (a === "--json") {
       result.json = true;
     } else if (a === "--close" || a === "-c") {
-      if (i + 1 < args.length) {
-        result.close = args[++i];
+      const val = args[i + 1];
+      if (val === undefined || !val.trim() || val.startsWith("-")) {
+        return { error: `Option '${a}' requires a thread ID value.` };
       }
+      result.close = val;
+      i++;
     } else if (a.startsWith("--close=") || a.startsWith("-c=")) {
-      result.close = a.slice(a.indexOf("=") + 1);
+      const val = a.slice(a.indexOf("=") + 1);
+      if (!val.trim() || val.startsWith("-")) {
+        return {
+          error: `Option '${a.slice(0, a.indexOf("="))}' requires a thread ID value.`,
+        };
+      }
+      result.close = val;
     } else if (a === "-m" || a === "--message") {
-      if (i + 1 < args.length) {
-        result.message = args[++i];
+      const val = args[i + 1];
+      if (val === undefined || !val.trim() || isOptionLike(val)) {
+        return { error: `Option '${a}' requires a value.` };
       }
+      result.message = val;
+      i++;
     } else if (a.startsWith("-m=") || a.startsWith("--message=")) {
-      result.message = a.slice(a.indexOf("=") + 1);
-    } else if (!a.startsWith("-")) {
-      if (result.prTarget === "current") {
-        result.prTarget = a;
+      const val = a.slice(a.indexOf("=") + 1);
+      if (!val.trim() || isOptionLike(val)) {
+        return {
+          error: `Option '${a.slice(0, a.indexOf("="))}' requires a value.`,
+        };
       }
+      result.message = val;
+    } else if (a.startsWith("-")) {
+      return { error: `Unknown option '${a}'.` };
+    } else if (targetSeen) {
+      return {
+        error: `Unexpected extra argument '${a}'. Only one PR target is allowed.`,
+      };
+    } else {
+      targetSeen = true;
+      result.prTarget = a;
     }
+  }
+
+  if (result.close !== undefined && result.message === undefined) {
+    return {
+      error:
+        "Option --close requires -m/--message to specify the resolution explanation.",
+    };
+  }
+  if (result.message !== undefined && result.close === undefined) {
+    return {
+      error: "Option -m/--message is only valid together with --close.",
+    };
   }
 
   return result;
@@ -239,16 +282,17 @@ async function main() {
     process.exit(0);
   }
 
+  if (parsed.error) {
+    console.error(`❌ ${parsed.error}`);
+    process.exit(1);
+  }
+
   try {
+    const explicitPr = parsePrTarget(parsed.prTarget);
     const octokit = await getOctokit();
     const repoDetails = await getRepoDetails();
-    let resolvedPr;
-    const targetNum = parseInt(parsed.prTarget, 10);
-    if (!Number.isNaN(targetNum) && parsed.prTarget !== "current") {
-      resolvedPr = targetNum;
-    } else {
-      resolvedPr = await getCurrentPRNumber(octokit, repoDetails);
-    }
+    const resolvedPr =
+      explicitPr ?? (await getCurrentPRNumber(octokit, repoDetails));
 
     if (!resolvedPr) {
       throw new Error(

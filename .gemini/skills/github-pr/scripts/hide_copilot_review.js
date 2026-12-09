@@ -1,5 +1,10 @@
 #!/usr/bin/env node
-import { getCurrentPRNumber, getOctokit, getRepoDetails } from "./auth.js";
+import {
+  getCurrentPRNumber,
+  getOctokit,
+  getRepoDetails,
+  parsePrTarget,
+} from "./auth.js";
 
 export const MINIMIZE_COMMENT_MUTATION = `
 mutation MinimizeComment($input: MinimizeCommentInput!) {
@@ -147,10 +152,10 @@ export async function hideResolvedCopilotReviews({
   classifier = "RESOLVED",
   dryRun = false,
 }) {
-  const numericPr =
-    typeof prNumber === "string"
-      ? parseInt(prNumber.replace(/^#/, ""), 10)
-      : prNumber;
+  const numericPr = parsePrTarget(prNumber);
+  if (numericPr === null) {
+    throw new Error("A PR number is required to hide Copilot reviews.");
+  }
 
   // 1. Paginate all review threads
   const allThreads = [];
@@ -263,7 +268,7 @@ export async function hideResolvedCopilotReviews({
 /**
  * Parses CLI arguments for hide_copilot_review.js.
  * @param {Array<string>} args
- * @returns {{prTarget?: string, dryRun?: boolean, json?: boolean, help?: boolean}}
+ * @returns {{prTarget?: string, dryRun?: boolean, json?: boolean, help?: boolean, error?: string}}
  */
 export function parseHideArgs(args = []) {
   const result = {
@@ -271,6 +276,7 @@ export function parseHideArgs(args = []) {
     dryRun: false,
     json: false,
   };
+  let targetSeen = false;
 
   for (const a of args) {
     if (a === "-h" || a === "--help") {
@@ -279,10 +285,15 @@ export function parseHideArgs(args = []) {
       result.dryRun = true;
     } else if (a === "--json") {
       result.json = true;
-    } else if (!a.startsWith("-")) {
-      if (result.prTarget === "current") {
-        result.prTarget = a;
-      }
+    } else if (a.startsWith("-")) {
+      return { error: `Unknown option '${a}'.` };
+    } else if (targetSeen) {
+      return {
+        error: `Unexpected extra argument '${a}'. Only one PR target is allowed.`,
+      };
+    } else {
+      targetSeen = true;
+      result.prTarget = a;
     }
   }
 
@@ -317,17 +328,18 @@ async function main() {
     process.exit(0);
   }
 
+  if (parsed.error) {
+    console.error(`❌ ${parsed.error}`);
+    process.exit(1);
+  }
+
   try {
+    const explicitPr = parsePrTarget(parsed.prTarget);
     const octokit = await getOctokit();
     const repoDetails = await getRepoDetails();
 
-    let resolvedPr;
-    const targetNum = parseInt(parsed.prTarget, 10);
-    if (!Number.isNaN(targetNum) && parsed.prTarget !== "current") {
-      resolvedPr = targetNum;
-    } else {
-      resolvedPr = await getCurrentPRNumber(octokit, repoDetails);
-    }
+    const resolvedPr =
+      explicitPr ?? (await getCurrentPRNumber(octokit, repoDetails));
 
     if (!resolvedPr) {
       throw new Error(

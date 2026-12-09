@@ -351,6 +351,49 @@ export async function getCurrentPRNumber(octokitInstance, repoDetails) {
 }
 
 /**
+ * Reports whether a CLI value looks like an option flag (e.g. '-d', '--draft', '--json=x').
+ * Markdown-style values such as '- item', '---', or '' are not option-like.
+ * @param {string} value - The candidate option value
+ * @returns {boolean} True when the value starts with '-' or '--' followed by a letter
+ */
+export function isOptionLike(value) {
+  return typeof value === "string" && /^--?[A-Za-z]/.test(value);
+}
+
+/**
+ * Parses a CLI pull request target that must be 'current' or a PR number.
+ * @param {string|number|null|undefined} target - 'current', empty, a positive integer, or '#<n>'
+ * @returns {number|null} The PR number, or null when the current branch PR should be used
+ * @throws {Error} When the target is neither 'current' nor a positive integer
+ */
+export function parsePrTarget(target) {
+  if (target === undefined || target === null) {
+    return null;
+  }
+  if (typeof target === "number") {
+    if (Number.isSafeInteger(target) && target > 0) {
+      return target;
+    }
+    throw new Error(
+      `Invalid PR target '${target}'. Expected a positive PR number or 'current'.`,
+    );
+  }
+  const trimmed = String(target).trim();
+  if (trimmed === "" || trimmed === "current") {
+    return null;
+  }
+  if (/^#?[1-9]\d*$/.test(trimmed)) {
+    const num = Number(trimmed.replace(/^#/, ""));
+    if (Number.isSafeInteger(num)) {
+      return num;
+    }
+  }
+  throw new Error(
+    `Invalid PR target '${trimmed}'. Expected a positive PR number or 'current'.`,
+  );
+}
+
+/**
  * Prints help and usage information.
  */
 export function printHelp() {

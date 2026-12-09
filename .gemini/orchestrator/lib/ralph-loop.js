@@ -726,7 +726,7 @@ ${lastValidation.stderr || lastValidation.error || "(no stderr)"}
 
 Please review the staged code and the current plan (in plans/current.md), then implement any suggestions or fixes you have that are within the scope of the plan.
 
-On your first turn, call update_topic with a descriptive "title" and "summary" (e.g. title: "Ralph Review Loop - Iteration ${iteration}", summary: "Review staged code and active plan, implement surgical improvements, and verify tests/linters").
+On your first turn, call update_topic with a descriptive "title", "summary", and a granular "strategic_intent" (e.g. title: "Ralph Review Loop - Iteration ${iteration}", summary: "Review staged code and active plan, implement surgical improvements, and verify tests/linters", strategic_intent: "Inspect the staged diff for the first file needing improvement"). Update the topic with a new "strategic_intent" whenever your concrete objective changes.
 ${validationBlock}
 Instructions & Constraints:
 - Do NOT enter plan mode (do not call enter_plan_mode).
@@ -931,7 +931,7 @@ ${suggestionsText}
 </suggestions>
 ${validationBlock}
 Instructions & Constraints:
-- On your first turn, call update_topic with a descriptive "title" and "summary" (e.g. title: "Implement Review Suggestions - Iteration ${iteration}", summary: "Implement critical and medium suggestions from review, update plan, and verify tests/linters").
+- On your first turn, call update_topic with a descriptive "title", "summary", and a granular "strategic_intent" (e.g. title: "Implement Review Suggestions - Iteration ${iteration}", summary: "Implement critical and medium suggestions from review, update plan, and verify tests/linters", strategic_intent: "Implement suggestion 1 in the affected file"). Update the topic with a new "strategic_intent" whenever your concrete objective changes.
 - Since there are critical and/or medium suggestions, you must implement ALL suggestions that are within scope of the plan.
 - You have access to GrepSearch (and grep_search) to search across workspace file contents.
 - Do NOT enter plan mode (do not call enter_plan_mode).
@@ -1226,7 +1226,7 @@ ${formattedRemaining}
 </remaining_suggestions>
 ${validationBlock}
 Instructions & Constraints:
-- On your first turn, call update_topic with a descriptive "title" and "summary" (e.g. title: "Implement Suggestions ${currentSuggestionIndex}-${Math.min(currentSuggestionIndex + 2, totalSuggestions)}/${totalSuggestions}").
+- On your first turn, call update_topic with a descriptive "title", "summary", and a granular "strategic_intent" (e.g. title: "Implement Suggestions ${currentSuggestionIndex}-${Math.min(currentSuggestionIndex + 2, totalSuggestions)}/${totalSuggestions}", strategic_intent: "Implement suggestion ${currentSuggestionIndex} in the affected file"). Update the topic with a new "strategic_intent" whenever your concrete objective changes.
 - You may implement UP TO 3 SUGGESTIONS in this single turn if they are related or straightforward. Do not overwhelm the turn budget.
 - Focus surgically on those suggestions and keep changes minimal and precise.
 - You have access to GrepSearch (and grep_search) to search across workspace file contents.
