@@ -43,6 +43,7 @@ The repository root `.envrc` delegates directly to `.dev/envrc.sh`:
 
 - When invoked under direnv on a workstation, it sources `.dev/rc.sh` and activates `use flake .dev#default`.
 - When sourced interactively (`source .envrc`), it checks if Docker is running and launches the container; if Docker is stopped, it gracefully falls back to native `nix develop .dev#default`.
+- The native shell runs with `--ignore-environment` and keeps only an explicit allowlist: terminal and Nix basics, the SSH agent, the same variables the container forwards (authentication tokens and `TF_IN_AUTOMATION`), `WORKSPACE` for the release scripts, and AWS and Kubernetes credentials (AWS keys, region, `AWS_PROFILE` and its config and credentials file paths, `KUBECONFIG`, `KUBE_CONFIG_PATH`) used by acceptance tests.
 - When executed directly (`./.dev/envrc.sh`), it launches the isolated container via `container-run.sh`.
 
 ## Workstation Usage

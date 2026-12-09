@@ -83,6 +83,10 @@ nf profile add "${DEV_DIR}" --profile "${profile}" 2>/dev/null || true
 nf profile list --profile "${profile}" 2>/dev/null || true
 
 echo "Starting..."
+# --ignore-environment drops everything not listed with --keep. Keep the same variables
+# container-run.sh forwards (authentication tokens and TF_IN_AUTOMATION), WORKSPACE for the
+# release scripts, and the cloud and cluster credentials provider acceptance tests rely on.
+# Variables that are unset on the host are simply absent in the shell.
 IN_NIX_SHELL=1 nf develop "${DEV_DIR}#default" \
   --ignore-environment \
   --impure \
@@ -94,6 +98,23 @@ IN_NIX_SHELL=1 nf develop "${DEV_DIR}#default" \
   --keep NIX_PROFILE \
   --keep SSH_AUTH_SOCK \
   --keep SSH_SK_PROVIDER \
+  --keep GITHUB_TOKEN \
+  --keep GH_TOKEN \
+  --keep GEMINI_API_KEY \
+  --keep ANTHROPIC_API_KEY \
+  --keep TF_IN_AUTOMATION \
+  --keep WORKSPACE \
+  --keep AWS_ROLE \
+  --keep AWS_REGION \
+  --keep AWS_DEFAULT_REGION \
+  --keep AWS_ACCESS_KEY_ID \
+  --keep AWS_SECRET_ACCESS_KEY \
+  --keep AWS_SESSION_TOKEN \
+  --keep AWS_PROFILE \
+  --keep AWS_CONFIG_FILE \
+  --keep AWS_SHARED_CREDENTIALS_FILE \
+  --keep KUBE_CONFIG_PATH \
+  --keep KUBECONFIG \
   --profile "${profile}" \
   --command bash -c "bash --rcfile '${DEV_DIR}/rc.sh'"
 
