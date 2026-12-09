@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { runFormat } from "./format.js";
 import { runLint, SUPPORTED_MODES as LINT_MODES } from "./lint.js";
 import { runTest, SUPPORTED_MODES as TEST_MODES } from "./test.js";
+import { isMainModule } from "./utils.js";
 
 /**
  * Prints help and usage information for validate.js.
@@ -268,10 +267,7 @@ async function main() {
   process.exit(success ? 0 : 1);
 }
 
-if (
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
-) {
+if (isMainModule(import.meta.url)) {
   main().catch((err) => {
     console.error(
       `❌ Fatal error in validation pipeline: ${err?.message || err}`,

@@ -434,20 +434,20 @@ Below is the technical reference for each workflow residing in `.github/workflow
 
 #### `pull_request.yaml`
 
-- **Goal**: Run static analysis, Go unit tests, code formatting checks, and commit validations across a hermetic Nix environment.
-- **Triggers**: `pull_request`, `push` (`main`, `release/v*`), `merge_group`.
-- **Permissions**: `contents: read`.
-- **Matrix Jobs (11 Hermetic Nix Jobs)**:
+- **Goal**: Build the provider, run Go and workflow-script unit tests, lint Terraform, workflows, shell, and JavaScript, scan for secrets, and validate commit messages in a hermetic Nix environment.
+- **Triggers**: `pull_request`, `merge_group`, `workflow_call` (invoked by release branch caller stubs).
+- **Permissions**: Workflow default `{}`, each job grants `contents: read`.
+- **Jobs (11 Hermetic Nix Jobs)**:
   1. `build`: Compiles provider binary (`make build`).
   2. `test`: Runs Go unit test suite (`make test`).
-  3. `lint`: Executes `golangci-lint` (`make lint`).
-  4. `fmt`: Checks Go formatting with `gofmt` (`make fmt`).
-  5. `codegen`: Runs `make generate` and asserts clean git status.
-  6. `shellcheck`: Lints all repository shell scripts.
-  7. `actionlint`: Lints GitHub workflow definitions.
-  8. `terraform-fmt`: Lints Terraform files (`terraform fmt -check -recursive`).
-  9. `tflint`: Analyzes example Terraform configurations.
-  10. `validate-commit-message`: Validates Conventional Commits and product directory impacts.
+  3. `terraform`: Checks Terraform formatting (`terraform fmt -check -recursive`) and runs `tflint --recursive` (`lint.js terraform`).
+  4. `actionlint`: Lints GitHub workflow definitions (`lint.js actionlint`).
+  5. `node-check`: Syntax-checks workflow scripts and blocks release manifest downgrades (`lint.js node-check`, `lint.js manifest`).
+  6. `node-test`: Runs workflow script unit tests (`lint.js node-test`).
+  7. `eslint`: Lints JavaScript sources (`lint.js eslint`).
+  8. `shellcheck`: Lints all repository shell scripts (`lint.js shellcheck`).
+  9. `validate-commit-message`: Validates Conventional Commits and product directory impacts.
+  10. `gitleaks`: Scans the working tree and history for secrets (`lint.js gitleaks`).
   11. `sensitive-checks`: Scans Go schema files for unmasked sensitive keywords.
 
 #### `dependabot-approve.yml`
@@ -600,7 +600,7 @@ Below is the technical reference for each workflow residing in `.github/workflow
 
 - **Goal**: Initialize a new canonical `release/v<N>` maintenance branch, or idempotently update existing release branches with new or modified caller stubs.
 - **Triggers**: `workflow_dispatch` (input: `branch`).
-- **Permissions**: `contents: read`.
+- **Permissions**: `contents: write`, `pull-requests: write`, `id-token: write`.
 - **Script**: `.github/workflows/scripts/setup-release-branch.js`.
 - **Key Behaviors**:
   - Enforces canonical naming (`release/v<N>`).
@@ -660,6 +660,7 @@ All automation logic resides in `.github/workflows/scripts/`.
 | **`sync-manifest.js`**           | `runSyncManifest`, `calculateNextMinorVersion`, `updateManifestContent`, `updateConfigContent`                                        | Aligns `.release-please-manifest.json` versions across active release branches to prevent backport version regressions.                                                                                                               |
 | **`validate-pr-description.js`** | `validatePrDescription`, `validateIssueExists`, `run`                                                                                 | Validates PR descriptions for valid `- Addresses: #<issue>` references, verifies issue status via Octokit, and writes `signal/pr-signal.json`.                                                                                        |
 | **`validate-commit-message.js`** | `validateMessage`, `validatePrefix`, `validateProductImpact`, `isProductFile`                                                         | Enforces Conventional Commits, validates subject length under 70 characters, checks spelling via cSpell, and restricts `feat:` commits to product directories.                                                                        |
+| **`lint-commit.js`**             | `lintCommit`, `readFilesList`                                                                                                         | Local entry point for `make lint-commit`. Validates the subject in `COMMIT_MSG` with `validateMessage`, using the staged paths in `COMMIT_FILES_FILE`, so local commits are checked the same way as CI.                               |
 | **`lint.js`**                    | `runTerraform`, `runActionlint`, `runShellcheck`, `runNodeCheck`, `runEslint`, `runGitleaks`, `runManifestCheck`                      | Unified linting wrapper orchestrating terraform fmt, actionlint, shellcheck, node syntax check, eslint, gitleaks secret scanning, and manifest downgrade checks.                                                                      |
 | **`e2e.js`**                     | `runFilterPr`, `runE2EStatus`, `runFindCompletedE2eRuns`, `runExecuteCleanup`                                                         | Filters E2E test triggers, posts commit statuses, discovers completed test runs, and orchestrates AWS resource cleanup via `cleanup.sh`.                                                                                              |
 | **`goreleaser.sh`**              | Bash script wrapping GoReleaser                                                                                                       | Validates GPG signing keys, generates multi-arch release archives, creates checksums, and signs release manifests.                                                                                                                    |
@@ -735,10 +736,11 @@ All tracking and backport issues are tracked on [**Rancher2 Terraform Project**]
 1. **Hermetic Test Execution**:
    All workflow scripts are covered by extensive unit test suites under `.github/workflows/scripts/*.test.js`. Tests mock Octokit REST/GraphQL calls, GitHub Actions context payloads, and child processes, executing hundreds of assertions across edge cases in under one second without making external network calls.
 2. **Local Environment Protection**:
-   All workflow scripts in `.github/workflows/scripts/` guard live Git and network mutations behind:
+   Scripts that run local `git` commands or mutate the working tree (`setup-release-branch.js`, and the RC tag dispatch path in `releases.js`) guard those operations behind:
    ```javascript
    if (process.env.GITHUB_ACTIONS === "true") {
-     // execute remote git or api mutation
+     // execute local git or worktree mutation
    }
    ```
-   This ensures that running unit test suites locally (e.g. `node --test` or `make test`) never alters local developer `.git/config`, remotes, or global configurations.
+   This ensures that running those scripts or their unit test suites locally (e.g. `node --test` or `make test`) never alters local developer `.git/config`, remotes, branches, or files.
+   This guard is not universal. Other scripts, such as `backports.js` and `auto-merge.js`, call the GitHub REST and GraphQL APIs directly using the injected `github` client and do not check `GITHUB_ACTIONS`. Their unit tests stay hermetic because they inject mocked clients. Running those scripts manually with real credentials performs real API mutations.

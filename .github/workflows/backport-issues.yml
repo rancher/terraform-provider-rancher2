@@ -71,8 +71,8 @@ jobs:
                 issue_number: issueNumber,
               });
             } catch (error) {
-              const targetIssue = Number.isInteger(issueNumber) ? issueNumber : (context.payload?.issue?.number ?? 'unknown');
-              core.warning(`Could not retrieve comments for issue #${targetIssue}: ${error.message}`);
+              core.setFailed(`Could not retrieve comments for issue #${issueNumber}: ${error.message}. Refusing to fall back to issue-only backport creation without knowing whether a tracking PR exists.`);
+              return;
             }
 
             const trackingRegex = /<!--\s*tracking-pr:\s*#?(\d+)\s*-->/i;

@@ -1,6 +1,14 @@
 #!/usr/bin/env node
-import { getOctokit, getRepoDetails } from "./auth.js";
+import fs from "node:fs/promises";
+import {
+  getOctokit,
+  getRepoDetails,
+  isOptionLike,
+  isPrUrl,
+  parsePrTarget,
+} from "./auth.js";
 import { findPR } from "./find_pr.js";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Updates a pull request's title, body, and/or state.
@@ -58,66 +66,93 @@ export async function updatePR({
  * - [pr_target, title]
  * - [title, body]
  * - [title]
- * - [--title title] [--body body] [--state open|closed] [pr_target]
- * - [-t title] [-b body] [-s open|closed] [pr_target]
+ * - [--title title] [--body body] [--body-file path] [--state open|closed] [pr_target]
+ * - [-t title] [-b body] [-F path] [-s open|closed] [pr_target]
  * @param {Array<string>} args
- * @returns {{prTarget?: string, title?: string, body?: string, state?: string}}
+ * @returns {{prTarget?: string, title?: string, body?: string, bodyFile?: string, state?: string}}
  */
 export function parseUpdateArgs(args) {
   if (!args || args.length === 0) {
     return {};
   }
 
-  const hasFlags = args.some(
-    (a) =>
-      a === "-t" ||
-      a === "--title" ||
-      a === "-b" ||
-      a === "--body" ||
-      a === "-s" ||
-      a === "--state" ||
-      a.startsWith("-t=") ||
-      a.startsWith("--title=") ||
-      a.startsWith("-b=") ||
-      a.startsWith("--body=") ||
-      a.startsWith("-s=") ||
-      a.startsWith("--state="),
+  const optionKeys = {
+    "-t": "title",
+    "--title": "title",
+    "-b": "body",
+    "--body": "body",
+    "-F": "bodyFile",
+    "--body-file": "bodyFile",
+    "-s": "state",
+    "--state": "state",
+  };
+  const optionName = (a) => (a.includes("=") ? a.slice(0, a.indexOf("=")) : a);
+
+  // Any option-like argument that is not a known flag is a typo (e.g. '--titel'); never post it as PR text.
+  const unknown = args.find(
+    (a) => isOptionLike(a) && !Object.hasOwn(optionKeys, optionName(a)),
   );
+  if (unknown) {
+    return { error: `Unknown option: ${optionName(unknown)}` };
+  }
+
+  const hasFlags = args.some((a) => Object.hasOwn(optionKeys, optionName(a)));
 
   if (hasFlags) {
+    const values = {};
     let prTarget = undefined;
-    let title = undefined;
-    let body = undefined;
-    let state = undefined;
 
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
-      if ((a === "-t" || a === "--title") && i + 1 < args.length) {
-        title = args[++i];
-      } else if (a.startsWith("-t=") || a.startsWith("--title=")) {
-        title = a.slice(a.indexOf("=") + 1);
-      } else if ((a === "-b" || a === "--body") && i + 1 < args.length) {
-        body = args[++i];
-      } else if (a.startsWith("-b=") || a.startsWith("--body=")) {
-        body = a.slice(a.indexOf("=") + 1);
-      } else if ((a === "-s" || a === "--state") && i + 1 < args.length) {
-        state = args[++i];
-      } else if (a.startsWith("-s=") || a.startsWith("--state=")) {
-        state = a.slice(a.indexOf("=") + 1);
-      } else if (!prTarget && !a.startsWith("-")) {
+      const opt = optionName(a);
+      if (Object.hasOwn(optionKeys, opt)) {
+        let val;
+        if (a.includes("=")) {
+          val = a.slice(a.indexOf("=") + 1);
+        } else if (i + 1 < args.length && !isOptionLike(args[i + 1])) {
+          val = args[++i];
+        }
+        if (val === undefined || val === "") {
+          return { error: `Option '${opt}' requires a value.` };
+        }
+        values[optionKeys[opt]] = val;
+      } else if (prTarget === undefined) {
         prTarget = a;
+      } else {
+        return { error: `Unexpected argument: ${a}` };
       }
     }
-    const result = { prTarget: prTarget || "current", title, body };
-    if (state !== undefined) {
-      result.state = state;
+
+    if (
+      values.state !== undefined &&
+      values.state !== "open" &&
+      values.state !== "closed"
+    ) {
+      return {
+        error: `Invalid state '${values.state}'. Expected 'open' or 'closed'.`,
+      };
+    }
+    const targetError = validateUpdateTarget(prTarget);
+    if (targetError) {
+      return { error: targetError };
+    }
+
+    const result = {
+      prTarget: prTarget || "current",
+      title: values.title,
+      body: values.body,
+    };
+    if (values.bodyFile !== undefined) {
+      result.bodyFile = values.bodyFile;
+    }
+    if (values.state !== undefined) {
+      result.state = values.state;
     }
     return result;
   }
 
   const isNum = (v) =>
-    /^#?\d+$/.test(String(v || "").trim()) ||
-    /\/pull\/(\d+)/.test(String(v || ""));
+    /^#?\d+$/.test(String(v || "").trim()) || isPrUrl(String(v || ""));
 
   if (args.length === 1) {
     return { prTarget: "current", title: args[0], body: undefined };
@@ -125,11 +160,18 @@ export function parseUpdateArgs(args) {
 
   if (args.length === 2) {
     if (args[0] === "current" || isNum(args[0])) {
-      return { prTarget: args[0], title: args[1], body: undefined };
+      const targetError = validateUpdateTarget(args[0]);
+      return targetError
+        ? { error: targetError }
+        : { prTarget: args[0], title: args[1], body: undefined };
     }
     return { prTarget: "current", title: args[0], body: args[1] };
   }
 
+  const targetError = validateUpdateTarget(args[0]);
+  if (targetError) {
+    return { error: targetError };
+  }
   return {
     prTarget: args[0],
     title: args[1],
@@ -138,11 +180,38 @@ export function parseUpdateArgs(args) {
 }
 
 /**
+ * Validates an update_pr target: 'current', a PR number ('42' or '#42'), a PR URL, or a branch name.
+ * @param {string|undefined} target - Candidate PR target
+ * @returns {string|null} An error message, or null when the target is acceptable
+ */
+function validateUpdateTarget(target) {
+  if (target === undefined || target === "current" || isPrUrl(target)) {
+    return null;
+  }
+  if (/^#?\d+$/.test(target.trim())) {
+    try {
+      parsePrTarget(target);
+      return null;
+    } catch (err) {
+      return err.message;
+    }
+  }
+  if (
+    target.trim() === "" ||
+    /^https?:\/\//i.test(target) ||
+    /\s/.test(target.trim())
+  ) {
+    return `Invalid PR target '${target}'. Expected a PR number, PR URL, branch name, or 'current'.`;
+  }
+  return null;
+}
+
+/**
  * Prints help and usage information.
  */
 export function printHelp() {
   console.log(`Usage: update_pr.js [pr_number_or_current] <title> [body]
-   or: update_pr.js [pr_number_or_current] [--title title] [--body body] [--state open|closed]
+   or: update_pr.js [pr_number_or_current] [--title title] [--body body] [--body-file path] [--state open|closed]
 
 Arguments:
   pr_number_or_current         PR number, URL, or 'current' (default: 'current')
@@ -152,8 +221,12 @@ Arguments:
 Options:
   -t, --title <text>           Set the pull request title
   -b, --body <text>            Set the pull request body
+  -F, --body-file <path>       Read pull request body from file
   -s, --state <open|closed>    Update pull request state ('open' or 'closed')
   -h, --help                   Show this help message
+
+Unknown options (e.g. a mistyped '--titel') are rejected instead of being written to the PR.
+A value that starts with '-' must use the '=' form (e.g. --title='-x: fix').
 
 Environment Variables:
   GH_REPO / GITHUB_REPOSITORY  Target repository in 'owner/repo' format (overrides git remote detection)
@@ -161,31 +234,59 @@ Environment Variables:
 `);
 }
 
-async function main() {
-  const args = process.argv.slice(2);
+/**
+ * CLI execution handler for update_pr.js.
+ * @param {Array<string>} [args]
+ * @param {object} [deps]
+ * @returns {Promise<{exitCode: number, updated?: object, error?: Error}>}
+ */
+export async function runCli(args = process.argv.slice(2), deps = {}) {
+  const log = deps.log || console.log;
+  const error = deps.error || console.error;
+  const readFile = deps.readFile || fs.readFile;
+  const getRepo = deps.getRepoDetails || getRepoDetails;
+  const getClient = deps.getOctokit || getOctokit;
+  const findPRFn = deps.findPR || findPR;
+  const updatePRFn = deps.updatePR || updatePR;
+
   if (args.includes("-h") || args.includes("--help")) {
     printHelp();
-    process.exit(0);
+    return { exitCode: 0 };
   }
 
-  const { prTarget, title, body, state } = parseUpdateArgs(args);
+  const parsed = parseUpdateArgs(args);
+  if (parsed.error) {
+    error(`❌ Error: ${parsed.error}`);
+    return { exitCode: 1, error: new Error(parsed.error) };
+  }
+  const { prTarget, title, bodyFile, state } = parsed;
+  let body = parsed.body;
+
+  if (bodyFile && body === undefined) {
+    try {
+      body = await readFile(bodyFile, "utf8");
+    } catch (err) {
+      error(`❌ Error reading body file '${bodyFile}': ${err.message}`);
+      return { exitCode: 1, error: err };
+    }
+  }
 
   if (title === undefined && body === undefined && state === undefined) {
-    console.error(
+    error(
       "Usage: update_pr.js [pr_number_or_current] <title_or_empty> [body_or_empty]",
     );
-    console.error(
-      "   or: update_pr.js [pr_number_or_current] [--title title] [--body body] [--state open|closed]",
+    error(
+      "   or: update_pr.js [pr_number_or_current] [--title title] [--body body] [--body-file path] [--state open|closed]",
     );
-    process.exit(1);
+    return { exitCode: 1, error: new Error("Missing update parameters") };
   }
 
-  const { owner, repo } = await getRepoDetails();
-  const octokit = await getOctokit();
+  const { owner, repo } = await getRepo();
+  const octokit = await getClient();
 
   let prNumber;
   try {
-    const pr = await findPR({
+    const pr = await findPRFn({
       octokit,
       owner,
       repo,
@@ -193,12 +294,12 @@ async function main() {
     });
     prNumber = pr.number;
   } catch (err) {
-    console.error(`❌ Error: ${err.message}`);
-    process.exit(1);
+    error(`❌ Error: ${err.message}`);
+    return { exitCode: 1, error: err };
   }
 
   try {
-    const updated = await updatePR({
+    const updated = await updatePRFn({
       octokit,
       owner,
       repo,
@@ -207,18 +308,23 @@ async function main() {
       body,
       state,
     });
-    console.log(
+    log(
       `✅ Successfully updated PR #${updated.number}: "${updated.title}" (State: ${updated.state})`,
     );
+    return { exitCode: 0, updated };
   } catch (err) {
-    console.error(`❌ Error updating PR: ${err.message}`);
-    process.exit(1);
+    error(`❌ Error updating PR: ${err.message}`);
+    return { exitCode: 1, error: err };
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+async function main() {
+  const res = await runCli(process.argv.slice(2));
+  if (res.exitCode !== 0) {
+    process.exit(res.exitCode);
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   main();
 }

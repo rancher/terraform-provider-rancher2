@@ -70,6 +70,7 @@
     "git branch -v",
     "git branch -l",
     "git branch --list 'release/*'",
+    "git branch --list new-feature",
     "git remote",
     "git remote -v",
     "git remote --verbose",

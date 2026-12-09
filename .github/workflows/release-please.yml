@@ -217,7 +217,8 @@ jobs:
       - release-please-pr
     if: |
       !cancelled() &&
-      needs.release-please-pr.result == 'success'
+      needs.release-please-pr.result == 'success' &&
+      needs.release-please-release.outputs.release_created == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:

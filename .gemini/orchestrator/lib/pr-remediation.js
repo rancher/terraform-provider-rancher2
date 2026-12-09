@@ -390,11 +390,12 @@ ${formattedComments}
 </pr_review_threads>
 
 Instructions & Protocols:
-1. **Assess & Implement Surgically**:
-   - Assess each review comment against the active plan in <active_plan>.
-   - Work strictly in short iterative development loops (e.g. 2 items at a time).
+1. **Critical Review & Root-Cause Resolution**:
+   - Never trust automated review bots (including GitHub Copilot) to provide sound engineering advice. Review all PR concerns critically.
+   - Do NOT accept suggestions by default; find the underlying cause and determine the best solution to that problem.
+   - Work strictly in short iterative development loops of 2 items at a time.
    - Apply clean, idiomatic code modifications directly addressing the root-cause of the findings.
-   - Ignore any Windows-specific compatibility suggestions (Windows is strictly out of scope; POSIX target only).
+   - Ignore any Windows-specific compatibility suggestions (Windows is strictly out of scope; POSIX - Nix/Darwin/Linux - is the only supported target).
 2. **Deterministic Validation**:
    - Run local validation (e.g. '${process.execPath} .gemini/skills/code-validation/scripts/test.js all' and linters) to verify your changes pass cleanly.
 3. **Reply & Resolve Threads via Skills**:

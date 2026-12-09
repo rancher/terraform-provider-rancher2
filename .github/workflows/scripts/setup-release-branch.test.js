@@ -895,6 +895,7 @@ describe("setup-release-branch.js", () => {
           core: { info: () => {}, warning: () => {}, setFailed: () => {} },
           process: {
             env: {
+              GITHUB_ACTIONS: "true",
               INPUT_BRANCH: "release/v16",
               LAST_RELEASE_SHA: "  abcdefabcdefabcdefabcdefabcdefabcdefabcd  ",
             },
@@ -960,6 +961,7 @@ describe("setup-release-branch.js", () => {
           core: { info: () => {}, warning: () => {}, setFailed: () => {} },
           process: {
             env: {
+              GITHUB_ACTIONS: "true",
               INPUT_BRANCH: "release/v16",
               LAST_RELEASE_SHA: "invalid-short-sha",
             },
