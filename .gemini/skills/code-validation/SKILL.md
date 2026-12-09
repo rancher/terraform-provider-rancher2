@@ -37,7 +37,7 @@ node .gemini/skills/code-validation/scripts/lint.js [mode]
 
 Available modes: `all`, `terraform`, `actionlint`, `eslint`, `shellcheck`, `shfmt`, `prettier`, `markdownlint`, `golangci-lint`, `tests`, `gitleaks`, `cspell`.
 
-The `eslint` mode runs `make lint-scripts` when the repository defines that target; otherwise it runs the repository's own ESLint (`node_modules/.bin/eslint`, falling back to `eslint` on `PATH`) against its own config.
+The `eslint` mode runs `make lint-scripts` when the repository defines that target; otherwise it runs the repository's own ESLint (`node_modules/.bin/eslint`, falling back to `eslint` on `PATH`) against its own config. With `--fix` it always runs ESLint directly with `--fix`, because `lint-scripts` is check-only.
 
 To automatically format code where supported during static analysis:
 

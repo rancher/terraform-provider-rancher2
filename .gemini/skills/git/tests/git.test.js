@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { Buffer } from "node:buffer";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -63,7 +64,10 @@ import {
   readIgnoredFile,
 } from "../scripts/read-ignored-file.js";
 import {
+  chunkPaths,
   parseStageArgs as parseStageFilesArgs,
+  STAGE_CHUNK_MAX_BYTES,
+  STAGE_CHUNK_SIZE,
   stageFiles,
 } from "../scripts/stage-files.js";
 import {
@@ -472,6 +476,101 @@ test("git skill - stageFiles unit tests", async (t) => {
       assert.deepStrictEqual(rawCalls, [
         ["rm", "--ignore-unmatch", "--", "deleted.txt"],
       ]);
+    },
+  );
+
+  await t.test(
+    "stages large changesets in bounded chunks, each with the -- separator",
+    async () => {
+      const files = Array.from({ length: 250 }, (_, i) => `file-${i}.txt`);
+      const { git, addCalls } = makeStageGit({ lsFiles: files.join("\n") });
+      const staged = await stageFiles({
+        git,
+        all: true,
+        includeUntracked: true,
+      });
+      assert.strictEqual(STAGE_CHUNK_SIZE, 100);
+      assert.deepStrictEqual(staged, files);
+      assert.strictEqual(addCalls.length, 3);
+      assert.deepStrictEqual(
+        addCalls.map((c) => c.length - 2),
+        [100, 100, 50],
+      );
+      for (const call of addCalls) {
+        assert.deepStrictEqual(call.slice(0, 2), ["add", "--"]);
+      }
+      assert.deepStrictEqual(
+        addCalls.flatMap((c) => c.slice(2)),
+        files,
+      );
+    },
+  );
+
+  await t.test(
+    "chunkPaths bounds chunks by argv bytes as well as count",
+    () => {
+      assert.strictEqual(STAGE_CHUNK_MAX_BYTES, 64 * 1024);
+      // 50 paths of 2000 bytes each: well under the count limit but ~100 KiB of argv.
+      const longPaths = Array.from(
+        { length: 50 },
+        (_, i) => `${"d/".repeat(995)}f${String(i).padStart(2, "0")}`,
+      );
+      const chunks = chunkPaths(longPaths);
+      assert.ok(chunks.length > 1, "long paths must be split by byte budget");
+      for (const chunk of chunks) {
+        const bytes = chunk.reduce(
+          (sum, p) => sum + Buffer.byteLength(p) + 1 + 8,
+          0,
+        );
+        assert.ok(bytes <= STAGE_CHUNK_MAX_BYTES, `chunk uses ${bytes} bytes`);
+      }
+      assert.deepStrictEqual(chunks.flat(), longPaths);
+    },
+  );
+
+  await t.test(
+    "chunkPaths gives an oversized path its own chunk and handles empty input",
+    () => {
+      assert.deepStrictEqual(chunkPaths([]), []);
+      assert.deepStrictEqual(
+        chunkPaths(["a", "bbbbbbbb", "c"], { maxBytes: 12 }),
+        [["a"], ["bbbbbbbb"], ["c"]],
+      );
+      assert.deepStrictEqual(chunkPaths(["a", "b", "c"], { maxCount: 2 }), [
+        ["a", "b"],
+        ["c"],
+      ]);
+    },
+  );
+
+  await t.test(
+    "applies the missing-path fallback only to the chunk that failed",
+    async () => {
+      const files = Array.from({ length: 150 }, (_, i) => `gone-${i}.txt`);
+      const { git, addCalls, rawCalls } = makeStageGit({
+        onAdd: (_args, n) => {
+          if (n === 2) {
+            throw new Error(
+              "fatal: pathspec 'gone-120.txt' did not match any files",
+            );
+          }
+        },
+      });
+      await stageFiles({ git, files });
+      // chunk 1 (100 paths) succeeds; chunk 2 (50 paths) fails and none exist, so only rm runs for it.
+      assert.strictEqual(addCalls.length, 2);
+      assert.strictEqual(addCalls[0].length - 2, 100);
+      assert.strictEqual(addCalls[1].length - 2, 50);
+      assert.strictEqual(rawCalls.length, 1);
+      assert.deepStrictEqual(rawCalls[0].slice(0, 3), [
+        "rm",
+        "--ignore-unmatch",
+        "--",
+      ]);
+      assert.deepStrictEqual(
+        rawCalls[0].slice(3).sort(),
+        files.slice(100).sort(),
+      );
     },
   );
 
@@ -2663,38 +2762,97 @@ test("git skill - commit.js with --push unit tests", async (t) => {
       ]);
       assert.strictEqual(parsed4.message, "fix: test message");
       assert.deepStrictEqual(parsed4.files, ["file1.js", "file2.js"]);
+
+      // Everything after `--` is a file, even when it looks like a flag.
+      const parsed5 = parseCommitOptions([
+        "-m",
+        "docs: x",
+        "--",
+        "-A",
+        "--amend",
+        "-p",
+        "a.txt",
+      ]);
+      assert.strictEqual(parsed5.message, "docs: x");
+      assert.strictEqual(parsed5.push, false);
+      assert.deepStrictEqual(parsed5.files, ["-A", "--amend", "-p", "a.txt"]);
     },
   );
 
   await t.test(
-    "createCommit passes scoped files to git.commit and diffSummary",
+    "createCommit commits scoped files via a NUL pathspec file, not argv",
     async () => {
-      let committedFiles = null;
-      let cachedArgs = null;
+      let rawArgs = null;
+      let pathspecContents = null;
+      let pathspecFile = null;
+      const cachedArgs = [];
+      const files = [
+        "docs/README.md",
+        "--amend",
+        ...Array.from({ length: 150 }, (_, i) => `docs/${i}.md`),
+      ];
 
       const mockGit = {
         branch: async () => ({ current: "feature/commit-scoped-test" }),
         diffSummary: async (args) => {
-          cachedArgs = args;
+          cachedArgs.push(args);
           return { files: [{ file: "docs/README.md" }] };
         },
-        revparse: async () => process.cwd(),
-        commit: async (msg, files) => {
-          committedFiles = files;
-          return { commit: "1234567", branch: "feature/commit-scoped-test" };
+        revparse: async (args) =>
+          args[0] === "HEAD" ? "1234567\n" : process.cwd(),
+        commit: async () => {
+          throw new Error(
+            "scoped commits must not use git.commit (no -- separator)",
+          );
+        },
+        raw: async (args) => {
+          rawArgs = args;
+          pathspecFile = args
+            .find((a) => a.startsWith("--pathspec-from-file="))
+            .slice("--pathspec-from-file=".length);
+          pathspecContents = await fs.readFile(pathspecFile, "utf8");
+          return "";
         },
       };
 
       const summary = await createCommit({
         git: mockGit,
         message: "docs: update readme",
-        files: ["docs/README.md"],
+        files,
         checkSpellingFn: async () => ({ valid: true }),
       });
 
       assert.strictEqual(summary.commit, "1234567");
-      assert.deepStrictEqual(committedFiles, ["docs/README.md"]);
-      assert.ok(cachedArgs.includes("docs/README.md"));
+      assert.strictEqual(summary.branch, "feature/commit-scoped-test");
+      assert.deepStrictEqual(rawArgs.slice(0, 4), [
+        "commit",
+        "-s",
+        "-m",
+        "docs: update readme",
+      ]);
+      assert.ok(rawArgs.includes("--pathspec-file-nul"));
+      assert.ok(
+        !rawArgs.some((a) => files.includes(a)),
+        "paths must not appear in argv",
+      );
+      assert.deepStrictEqual(pathspecContents.split("\0").slice(0, -1), files);
+      await assert.rejects(
+        fs.access(pathspecFile),
+        "pathspec file is removed after the commit",
+      );
+      // The scoped diff is chunked (152 paths > 100 per chunk) and every chunk uses `--`.
+      assert.strictEqual(cachedArgs.length, 2);
+      for (const args of cachedArgs) {
+        assert.deepStrictEqual(args.slice(0, 3), [
+          "--no-ext-diff",
+          "--cached",
+          "--",
+        ]);
+      }
+      assert.deepStrictEqual(
+        cachedArgs.flatMap((a) => a.slice(3)),
+        files,
+      );
     },
   );
 

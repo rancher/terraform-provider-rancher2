@@ -1,8 +1,101 @@
 #!/usr/bin/env node
+import { Buffer } from "node:buffer";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { simpleGit } from "simple-git";
 import { isExcludedByAIExclude } from "./read-ignored-file.js";
+
+/** Maximum number of paths passed to a single `git add` invocation. */
+export const STAGE_CHUNK_SIZE = 100;
+
+/**
+ * Maximum argv bytes the paths of a single `git add` invocation may use. The OS limit
+ * (ARG_MAX) covers argv plus the environment and is 1 MiB on macOS and usually 2 MiB on
+ * Linux, so 64 KiB leaves ample headroom for the environment and the fixed git arguments.
+ */
+export const STAGE_CHUNK_MAX_BYTES = 64 * 1024;
+
+/**
+ * Splits paths into chunks bounded both by count and by argv byte size, so that deep or
+ * unusually long paths cannot push a single `git add` past ARG_MAX (E2BIG). Each path
+ * costs its UTF-8 length plus a NUL terminator and an argv pointer slot. A path that is
+ * larger than the byte budget on its own still gets a chunk to itself.
+ * @param {Array<string>} paths
+ * @param {object} [options]
+ * @param {number} [options.maxCount]
+ * @param {number} [options.maxBytes]
+ * @returns {Array<Array<string>>}
+ */
+export function chunkPaths(
+  paths,
+  { maxCount = STAGE_CHUNK_SIZE, maxBytes = STAGE_CHUNK_MAX_BYTES } = {},
+) {
+  const chunks = [];
+  let current = [];
+  let bytes = 0;
+  for (const p of paths) {
+    const size = Buffer.byteLength(p) + 1 + 8;
+    if (
+      current.length > 0 &&
+      (current.length >= maxCount || bytes + size > maxBytes)
+    ) {
+      chunks.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(p);
+    bytes += size;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+/**
+ * Stages one chunk of paths. If git rejects a pathspec that no longer exists, the chunk is
+ * split into paths that exist (re-added, including broken symlinks) and paths that are gone
+ * (removed from the index with `git rm --ignore-unmatch`).
+ * @param {import('simple-git').SimpleGit} git
+ * @param {string} root
+ * @param {Array<string>} chunk
+ * @returns {Promise<void>}
+ */
+async function addChunk(git, root, chunk) {
+  try {
+    // `--` ends option parsing so paths beginning with `-` are never read as git flags.
+    await git.raw(["add", "--", ...chunk]);
+  } catch (err) {
+    if (!(err.message && err.message.includes("did not match any files"))) {
+      throw err;
+    }
+    const existing = [];
+    const missing = [];
+    await Promise.all(
+      chunk.map(async (file) => {
+        const fullPath = path.isAbsolute(file)
+          ? file
+          : path.resolve(root, file);
+        try {
+          await fs.lstat(fullPath);
+          existing.push(file);
+        } catch (statErr) {
+          if (statErr.code === "ENOENT" || statErr.code === "ENOTDIR") {
+            missing.push(file);
+          } else {
+            throw statErr;
+          }
+        }
+      }),
+    );
+    if (existing.length > 0) {
+      await git.raw(["add", "--", ...existing]);
+    }
+    if (missing.length > 0) {
+      await git.raw(["rm", "--ignore-unmatch", "--", ...missing]);
+    }
+  }
+}
 
 /**
  * Stages files safely, ensuring .aiexclude patterns are respected.
@@ -57,39 +150,11 @@ export async function stageFiles({
     }),
   );
 
-  try {
-    // `--` ends option parsing so paths beginning with `-` are never read as git flags.
-    await git.raw(["add", "--", ...targets]);
-  } catch (err) {
-    if (err.message && err.message.includes("did not match any files")) {
-      const existing = [];
-      const missing = [];
-      await Promise.all(
-        targets.map(async (file) => {
-          const fullPath = path.isAbsolute(file)
-            ? file
-            : path.resolve(root, file);
-          try {
-            await fs.lstat(fullPath);
-            existing.push(file);
-          } catch (statErr) {
-            if (statErr.code === "ENOENT" || statErr.code === "ENOTDIR") {
-              missing.push(file);
-            } else {
-              throw statErr;
-            }
-          }
-        }),
-      );
-      if (existing.length > 0) {
-        await git.raw(["add", "--", ...existing]);
-      }
-      if (missing.length > 0) {
-        await git.raw(["rm", "--ignore-unmatch", "--", ...missing]);
-      }
-    } else {
-      throw err;
-    }
+  // Stage in chunks bounded by count and argv bytes so large --all/--include-untracked
+  // changesets never exceed the OS argument-size limit. Chunks run sequentially because git
+  // holds a single index lock.
+  for (const chunk of chunkPaths(targets)) {
+    await addChunk(git, root, chunk);
   }
   return targets;
 }

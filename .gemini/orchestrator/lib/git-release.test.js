@@ -345,4 +345,60 @@ test("git-release repo-root, product detection, and commit safety", async (t) =>
       }
     },
   );
+
+  await t.test(
+    "stageAndCommit passes explicit paths to git commit via a NUL pathspec file",
+    async () => {
+      const original = { ...sys };
+      let commitArgs = null;
+      let pathspecContents = null;
+      let pathspecFile = null;
+      sys.execFileAsync = async (cmd, args) => {
+        if (args[0] === "commit") {
+          commitArgs = args;
+          const flag = args.find((a) => a.startsWith("--pathspec-from-file="));
+          pathspecFile = flag.slice("--pathspec-from-file=".length);
+          pathspecContents = await fs.readFile(pathspecFile, "utf8");
+        }
+        return { stdout: args[0] === "rev-parse" ? "feature\n" : "" };
+      };
+      try {
+        const dir = await makeRepo({ productPaths: ["rancher2/"] });
+        try {
+          sys.getRepoRoot = async () => dir;
+          const files = [
+            "docs/a b.md",
+            "-weird-name",
+            ...Array.from({ length: 300 }, (_, i) => `docs/${i}.md`),
+          ];
+          await stageAndCommit("docs: update", files);
+          assert.deepStrictEqual(commitArgs.slice(0, 5), [
+            "commit",
+            "-s",
+            "-S",
+            "-m",
+            "docs: update",
+          ]);
+          assert.ok(commitArgs.includes("--pathspec-file-nul"));
+          assert.ok(
+            !commitArgs.includes("--"),
+            "paths must not be passed in argv",
+          );
+          assert.ok(!commitArgs.some((a) => files.includes(a)));
+          assert.deepStrictEqual(
+            pathspecContents.split("\0").slice(0, -1),
+            files,
+          );
+          await assert.rejects(
+            fs.access(pathspecFile),
+            "pathspec file is removed after the commit",
+          );
+        } finally {
+          await fs.rm(dir, { recursive: true, force: true });
+        }
+      } finally {
+        Object.assign(sys, original);
+      }
+    },
+  );
 });

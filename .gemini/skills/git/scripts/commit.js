@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import { simpleGit } from "simple-git";
 import {
@@ -8,6 +11,7 @@ import {
   resolveProductRoots,
 } from "./product-roots.js";
 import { pushBranch } from "./push.js";
+import { chunkPaths } from "./stage-files.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -253,6 +257,62 @@ export async function validateCommit({
 }
 
 /**
+ * Returns the diff summary files for `baseArgs`, optionally scoped to `files`. Scoped paths
+ * always follow `--` and are passed in chunks bounded by argv size, so dash-prefixed names
+ * stay paths and long path lists cannot exceed ARG_MAX (E2BIG).
+ * @param {import('simple-git').SimpleGit} git
+ * @param {Array<string>} baseArgs
+ * @param {Array<string>|null} files
+ * @returns {Promise<Array<{file: string}>>}
+ */
+async function diffFilesInScope(git, baseArgs, files) {
+  if (!files) {
+    return (await git.diffSummary(baseArgs)).files;
+  }
+  const result = [];
+  for (const chunk of chunkPaths(files)) {
+    result.push(
+      ...(await git.diffSummary([...baseArgs, "--", ...chunk])).files,
+    );
+  }
+  return result;
+}
+
+/**
+ * Commits only `files`. simple-git's `commit()` places paths before options without a `--`
+ * separator, so a path such as `--amend` would be parsed as a git option. Instead the paths
+ * go through a NUL-separated `--pathspec-from-file`, which also keeps them out of argv.
+ * @param {object} params
+ * @param {import('simple-git').SimpleGit} params.git
+ * @param {string} params.message
+ * @param {Array<string>} params.files
+ * @param {boolean} params.gpgSign
+ * @returns {Promise<{commit: string}>}
+ */
+async function commitPaths({ git, message, files, gpgSign }) {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "commit-pathspec-"));
+  try {
+    const pathspecFile = path.join(tmpDir, "pathspec");
+    await fs.writeFile(pathspecFile, files.map((f) => `${f}\0`).join(""));
+    const args = ["commit", "-s"];
+    if (gpgSign) {
+      args.push("-S");
+    }
+    args.push(
+      "-m",
+      message,
+      `--pathspec-from-file=${pathspecFile}`,
+      "--pathspec-file-nul",
+    );
+    await git.raw(args);
+    const commit = (await git.revparse(["HEAD"])).trim();
+    return { commit };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Creates a validated commit, blocking main/master branch commits and enforcing all checks.
  * @param {object} params
  * @param {import('simple-git').SimpleGit} [params.git]
@@ -282,18 +342,19 @@ export async function createCommit({
     );
   }
 
-  const diffArgs = ["--no-ext-diff", "--cached"];
-  if (Array.isArray(files) && files.length > 0) {
-    diffArgs.push("--", ...files);
-  }
-  const diffSummary = await git.diffSummary(diffArgs);
-  if (diffSummary.files.length === 0) {
-    const unstagedArgs = [
-      "--no-ext-diff",
-      ...(Array.isArray(files) && files.length > 0 ? ["--", ...files] : []),
-    ];
-    const unstaged = await git.diffSummary(unstagedArgs);
-    if (unstaged.files.length === 0) {
+  const scoped = Array.isArray(files) && files.length > 0;
+  const stagedFiles = await diffFilesInScope(
+    git,
+    ["--no-ext-diff", "--cached"],
+    scoped ? files : null,
+  );
+  if (stagedFiles.length === 0) {
+    const unstagedFiles = await diffFilesInScope(
+      git,
+      ["--no-ext-diff"],
+      scoped ? files : null,
+    );
+    if (unstagedFiles.length === 0) {
       throw new Error(
         "No changes to commit (working tree clean and staging area empty).",
       );
@@ -306,7 +367,7 @@ export async function createCommit({
 
   const root = await getRepoRoot(git);
   const roots = await getProductRoots(root);
-  const affectsProduct = diffSummary.files.some((f) =>
+  const affectsProduct = stagedFiles.some((f) =>
     fileAffectsProduct(f.file, roots),
   );
   const validation = await validateCommit({
@@ -321,16 +382,16 @@ export async function createCommit({
     throw new Error(validation.reason);
   }
 
-  const commitOptions = { "-s": null };
-  if (gpgSign) {
-    commitOptions["-S"] = null;
+  let result;
+  if (scoped) {
+    result = await commitPaths({ git, message, files, gpgSign });
+  } else {
+    const commitOptions = { "-s": null };
+    if (gpgSign) {
+      commitOptions["-S"] = null;
+    }
+    result = await git.commit(message, undefined, commitOptions);
   }
-
-  const result = await git.commit(
-    message,
-    Array.isArray(files) && files.length > 0 ? files : undefined,
-    commitOptions,
-  );
   const summary = { ...result, branch: result.branch || currentBranch };
 
   if (push) {
@@ -423,8 +484,16 @@ export function parseCommitOptions(args) {
   let inFiles = false;
   const remainingArgs = [];
 
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
+  // Everything after the first `--` is a file path, even when it looks like a flag
+  // (e.g. a file literally named `-A`).
+  const sep = args.indexOf("--");
+  const optionArgs = sep === -1 ? args : args.slice(0, sep);
+  if (sep !== -1) {
+    files.push(...args.slice(sep + 1));
+  }
+
+  for (let i = 0; i < optionArgs.length; i++) {
+    const arg = optionArgs[i];
     if (arg === "--files") {
       inFiles = true;
       continue;
@@ -479,14 +548,17 @@ Options:
   -p, --push             Push commit to personal fork remote ('origin') immediately
   -f, --force            When used with --push, safe force-push with '--force-with-lease'
   -u, --set-upstream     When used with --push, set upstream tracking
-  --files <file...>      Restrict commit strictly to specified files
+  --files <file...>      Restrict commit strictly to specified files (stops at the next flag)
+  --                     Treat every following argument as a file to commit
   -h, --help             Show this help message
 `);
 }
 
 async function main() {
   const rawArgs = process.argv.slice(2);
-  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
+  const sep = rawArgs.indexOf("--");
+  const optionArgs = sep === -1 ? rawArgs : rawArgs.slice(0, sep);
+  if (optionArgs.includes("-h") || optionArgs.includes("--help")) {
     printHelp();
     process.exit(0);
   }

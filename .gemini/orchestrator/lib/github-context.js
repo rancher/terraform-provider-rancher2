@@ -36,7 +36,8 @@ export async function getPRComments(prTarget = "current", { repoRoot } = {}) {
     );
     return stdout;
   } catch (err) {
-    const stderrMsg = err.stderr || err.message;
+    // Some failures report their details on stdout with an empty stderr; keep both before the generic message.
+    const stderrMsg = err.stderr?.trim() || err.stdout?.trim() || err.message;
     throw new Error(
       `Failed to fetch PR comments programmatically: ${stderrMsg}`,
       { cause: err },

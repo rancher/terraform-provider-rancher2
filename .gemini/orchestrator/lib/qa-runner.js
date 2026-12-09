@@ -5,6 +5,27 @@ import { getRepoRoot } from "./utils.js";
 const execAsync = promisify(exec);
 
 /**
+ * Quotes a value as a single POSIX shell word. `exec` runs commands through /bin/sh,
+ * so an absolute interpreter path containing spaces or metacharacters must be quoted.
+ * @param {string} value
+ * @returns {string}
+ */
+export function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+// Run the validation scripts with the same Node runtime that launched the orchestrator,
+// not whichever `node` happens to be first on PATH.
+const NODE_BIN = shellQuote(process.execPath);
+
+export const DEFAULT_QA_COMMANDS = Object.freeze([
+  `${NODE_BIN} .gemini/skills/code-validation/scripts/lint.js all`,
+  `${NODE_BIN} .gemini/skills/code-validation/scripts/test.js all`,
+]);
+
+export const DEFAULT_FIXER_COMMAND = `${NODE_BIN} .gemini/skills/code-validation/scripts/lint.js all --fix`;
+
+/**
  * Runs the workspace tests and linters programmatically.
  * When `fix: true` is requested, the fixer is run sequentially before validation
  * to ensure determinism and prevent test runner race conditions.
@@ -20,11 +41,8 @@ const execAsync = promisify(exec);
 export async function runQAPipeline({
   fix = false,
   execFn = null,
-  commands = [
-    "node .gemini/skills/code-validation/scripts/lint.js all",
-    "node .gemini/skills/code-validation/scripts/test.js all",
-  ],
-  fixerCommand = "node .gemini/skills/code-validation/scripts/lint.js all --fix",
+  commands = [...DEFAULT_QA_COMMANDS],
+  fixerCommand = DEFAULT_FIXER_COMMAND,
   cwd = null,
 } = {}) {
   const runner = execFn || execAsync;

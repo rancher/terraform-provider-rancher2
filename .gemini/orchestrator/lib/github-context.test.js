@@ -49,6 +49,36 @@ test("github-context - getPRComments", async (t) => {
       );
     },
   );
+
+  await t.test("falls back to stdout when stderr is empty", async () => {
+    t.mock.method(sys, "execFileAsync", async () => {
+      const err = new Error("Process exited with code 1");
+      err.stderr = "  \n";
+      err.stdout = "Error: PR #448 not found\n";
+      throw err;
+    });
+
+    await assert.rejects(() => getPRComments("448"), {
+      message:
+        /Failed to fetch PR comments programmatically: Error: PR #448 not found$/,
+    });
+  });
+
+  await t.test(
+    "falls back to the error message when stderr and stdout are empty",
+    async () => {
+      t.mock.method(sys, "execFileAsync", async () => {
+        const err = new Error("spawn ENOENT");
+        err.stderr = "";
+        err.stdout = "";
+        throw err;
+      });
+
+      await assert.rejects(() => getPRComments("448"), {
+        message: /Failed to fetch PR comments programmatically: spawn ENOENT$/,
+      });
+    },
+  );
 });
 
 test("github-context - repo-root script path and nullish PR targets", async (t) => {

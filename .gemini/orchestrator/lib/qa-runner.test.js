@@ -1,9 +1,24 @@
 import assert from "node:assert";
 import { Buffer } from "node:buffer";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath, URL } from "node:url";
 
-import { isFileInReviewScope, parseOrchestratorArgs } from "../orchestrator.js";
-import { runQAPipeline } from "./qa-runner.js";
+import {
+  isFileInReviewScope,
+  parseOrchestratorArgs,
+  stageAndCommit,
+  stageReviewedFiles,
+} from "../orchestrator.js";
+import {
+  DEFAULT_FIXER_COMMAND,
+  DEFAULT_QA_COMMANDS,
+  runQAPipeline,
+  shellQuote,
+} from "./qa-runner.js";
 
 test("runQAPipeline execution flow and concurrency rules", async (t) => {
   await t.test(
@@ -18,10 +33,10 @@ test("runQAPipeline execution flow and concurrency rules", async (t) => {
       const result = await runQAPipeline({ fix: false, execFn: mockExec });
 
       assert.strictEqual(result.success, true);
-      assert.deepStrictEqual(executedCommands.sort(), [
-        "node .gemini/skills/code-validation/scripts/lint.js all",
-        "node .gemini/skills/code-validation/scripts/test.js all",
-      ]);
+      assert.deepStrictEqual(
+        executedCommands.sort(),
+        [...DEFAULT_QA_COMMANDS].sort(),
+      );
     },
   );
 
@@ -48,10 +63,7 @@ test("runQAPipeline execution flow and concurrency rules", async (t) => {
       const result = await runQAPipeline({ fix: true, execFn: mockExec });
 
       assert.strictEqual(result.success, true);
-      assert.strictEqual(
-        callOrder[0],
-        "node .gemini/skills/code-validation/scripts/lint.js all --fix",
-      );
+      assert.strictEqual(callOrder[0], DEFAULT_FIXER_COMMAND);
       assert.strictEqual(callOrder.length, 3);
       assert.ok(result.stdout.includes("fixed files"));
     },
@@ -332,6 +344,148 @@ test("runQAPipeline runs every command from the repository root", async (t) => {
       };
       await runQAPipeline({ fix: true, execFn: mockExec, cwd: "/some/repo" });
       assert.deepStrictEqual(seen, ["/some/repo", "/some/repo", "/some/repo"]);
+    },
+  );
+});
+
+test("qa-runner default commands use the active Node runtime", async (t) => {
+  await t.test(
+    "defaults invoke process.execPath, shell-quoted, rather than a bare node",
+    () => {
+      const prefix = `${shellQuote(process.execPath)} `;
+      for (const cmd of [...DEFAULT_QA_COMMANDS, DEFAULT_FIXER_COMMAND]) {
+        assert.ok(
+          cmd.startsWith(prefix),
+          `expected ${cmd} to start with ${prefix}`,
+        );
+        assert.ok(!cmd.startsWith("node "));
+      }
+      assert.ok(DEFAULT_FIXER_COMMAND.endsWith("lint.js all --fix"));
+    },
+  );
+
+  await t.test("shellQuote produces a single POSIX shell word", () => {
+    assert.strictEqual(shellQuote("/usr/bin/node"), "'/usr/bin/node'");
+    assert.strictEqual(
+      shellQuote("/opt/my node/bin/node"),
+      "'/opt/my node/bin/node'",
+    );
+    assert.strictEqual(shellQuote("/it's/node"), "'/it'\\''s/node'");
+  });
+});
+
+/**
+ * Creates a throwaway git repository with one committed tracked file and local identity
+ * settings so commits work without global git configuration or signing.
+ * @returns {Promise<{dir: string, run: (cmd: string, args: Array<string>) => string}>}
+ */
+async function makeTempRepo(prefix) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const run = (cmd, args) =>
+    execFileSync(cmd, args, { cwd: dir, encoding: "utf8" });
+  run("git", ["init", "-q", "-b", "feature/test"]);
+  run("git", ["config", "user.email", "t@t"]);
+  run("git", ["config", "user.name", "t"]);
+  run("git", ["config", "commit.gpgsign", "false"]);
+  await fs.writeFile(path.join(dir, "tracked.txt"), "v1\n");
+  run("git", ["add", "tracked.txt"]);
+  run("git", ["commit", "-q", "-m", "init"]);
+  return { dir, run };
+}
+
+const lines = (out) => out.split("\n").filter(Boolean).sort();
+
+test("orchestrator stages and commits reviewed paths literally", async (t) => {
+  await t.test(
+    "stage-files.js CLI stages flag-like paths after -- literally",
+    async () => {
+      const { dir, run } = await makeTempRepo("stage-cli-");
+      try {
+        // A tracked modification that `--all` (-A) would stage if `-A` were parsed as an option.
+        await fs.writeFile(path.join(dir, "tracked.txt"), "v2\n");
+        await fs.writeFile(path.join(dir, "-A"), "flag-like\n");
+        await fs.writeFile(path.join(dir, "--force"), "flag-like\n");
+
+        const script = fileURLToPath(
+          new URL("../../skills/git/scripts/stage-files.js", import.meta.url),
+        );
+        run(process.execPath, [script, "--", "-A", "--force"]);
+
+        assert.deepStrictEqual(
+          lines(run("git", ["diff", "--cached", "--name-only"])),
+          ["--force", "-A"],
+        );
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "stageReviewedFiles stages flag-like paths without touching other changes",
+    async () => {
+      const { dir, run } = await makeTempRepo("stage-reviewed-");
+      try {
+        await fs.writeFile(path.join(dir, "tracked.txt"), "v2\n");
+        await fs.writeFile(path.join(dir, "-A"), "flag-like\n");
+        const staged = await stageReviewedFiles(dir, ["-A"]);
+        assert.deepStrictEqual(staged, ["-A"]);
+        assert.deepStrictEqual(
+          lines(run("git", ["diff", "--cached", "--name-only"])),
+          ["-A"],
+        );
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "stageAndCommit commits exactly the reviewed paths, including flag-like names",
+    async () => {
+      const { dir, run } = await makeTempRepo("stage-commit-");
+      try {
+        // Unreviewed changes: a tracked modification and a separately staged file. Neither may
+        // be committed, and `--amend` must not rewrite the initial commit.
+        await fs.writeFile(path.join(dir, "tracked.txt"), "v2\n");
+        await fs.writeFile(path.join(dir, "pre-staged.txt"), "staged\n");
+        run("git", ["add", "pre-staged.txt"]);
+        await fs.writeFile(path.join(dir, "-A"), "flag-like\n");
+        await fs.writeFile(path.join(dir, "--amend"), "flag-like\n");
+
+        await stageAndCommit("docs: add flag-like files", dir, [
+          "-A",
+          "--amend",
+        ]);
+
+        assert.strictEqual(
+          run("git", ["rev-list", "--count", "HEAD"]).trim(),
+          "2",
+        );
+        assert.deepStrictEqual(
+          lines(run("git", ["show", "--name-only", "--format=", "HEAD"])),
+          ["--amend", "-A"],
+        );
+        assert.deepStrictEqual(
+          lines(run("git", ["diff", "--cached", "--name-only"])),
+          ["pre-staged.txt"],
+        );
+        assert.deepStrictEqual(lines(run("git", ["diff", "--name-only"])), [
+          "tracked.txt",
+        ]);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "stageAndCommit refuses an empty reviewed path list",
+    async () => {
+      await assert.rejects(
+        stageAndCommit("docs: x", "/nonexistent", []),
+        /No reviewed files available to stage/,
+      );
     },
   );
 });

@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -6,10 +8,10 @@ import {
   resolveProductRoots,
 } from "../../skills/git/scripts/product-roots.js";
 import { validateCommitMessage } from "../../skills/git/scripts/commit.js";
+import { chunkPaths } from "../../skills/git/scripts/stage-files.js";
 import { getRepoRoot } from "./utils.js";
 
 const MAX_BUFFER = 10 * 1024 * 1024;
-const STAGE_CHUNK_SIZE = 100;
 
 /** Branches that must never receive direct commits. */
 export const PROTECTED_BRANCHES = ["main", "master"];
@@ -162,20 +164,42 @@ export async function stageAndCommit(
     throw new Error(`Commit message validation failed: ${validation.reason}`);
   }
 
-  // Stage in chunks to avoid E2BIG; `--` keeps paths beginning with `-` from being parsed as options.
-  for (let i = 0; i < paths.length; i += STAGE_CHUNK_SIZE) {
-    await git(root, ["add", "--", ...paths.slice(i, i + STAGE_CHUNK_SIZE)]);
+  // Stage in chunks bounded by count and argv bytes to avoid E2BIG; `--` keeps paths
+  // beginning with `-` from being parsed as options.
+  for (const chunk of chunkPaths(paths)) {
+    await git(root, ["add", "--", ...chunk]);
   }
 
   const commitArgs = ["commit", "-s", "-S", "-m", commitMessage];
-  if (explicit) {
-    commitArgs.push("--", ...filesToStage);
+  if (!explicit) {
+    const { stdout, stderr } = await sys.execFileAsync("git", commitArgs, {
+      cwd: root,
+      maxBuffer: MAX_BUFFER,
+    });
+    return { stdout, stderr };
   }
-  const { stdout, stderr } = await sys.execFileAsync("git", commitArgs, {
-    cwd: root,
-    maxBuffer: MAX_BUFFER,
-  });
-  return { stdout, stderr };
+
+  // Pass explicit paths through a NUL-separated pathspec file rather than argv, so a large
+  // set of long paths cannot exceed ARG_MAX (E2BIG) at commit time either.
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "git-release-"));
+  const pathspecFile = path.join(tmpDir, "pathspec");
+  try {
+    await fs.writeFile(
+      pathspecFile,
+      filesToStage.map((p) => `${p}\0`).join(""),
+    );
+    commitArgs.push(
+      `--pathspec-from-file=${pathspecFile}`,
+      "--pathspec-file-nul",
+    );
+    const { stdout, stderr } = await sys.execFileAsync("git", commitArgs, {
+      cwd: root,
+      maxBuffer: MAX_BUFFER,
+    });
+    return { stdout, stderr };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 }
 
 /**

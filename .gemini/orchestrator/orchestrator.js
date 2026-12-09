@@ -9,8 +9,11 @@ import * as readline from "node:readline/promises";
 import { promisify } from "node:util";
 
 import { tool, z } from "@google/gemini-cli-sdk";
+import { simpleGit } from "simple-git";
 
 import { PREFERRED_DEFAULT_BRANCHES } from "../skills/git/scripts/create-branch.js";
+import { createCommit } from "../skills/git/scripts/commit.js";
+import { stageFiles } from "../skills/git/scripts/stage-files.js";
 
 // Import our deterministic modular libraries
 import {
@@ -21,7 +24,7 @@ import {
 } from "./lib/agent-runner.js";
 import { stripDiffMetadata, validateMessage } from "./lib/git-release.js";
 import { getPRComments } from "./lib/github-context.js";
-import { runQAPipeline } from "./lib/qa-runner.js";
+import { DEFAULT_QA_COMMANDS, runQAPipeline } from "./lib/qa-runner.js";
 import {
   DEFAULT_IMPLEMENTER_INSTRUCTIONS,
   captureGitState,
@@ -185,13 +188,35 @@ async function getWorkingTreePaths(targetRepoRoot) {
 }
 
 /**
+ * Stages explicit reviewed paths through the git skill's `stageFiles` (which enforces
+ * .aiexclude and stages with `--` in argv-bounded chunks). Calling the skill function in
+ * process, rather than spawning stage-files.js with the paths in argv, means a reviewed path
+ * such as `-A` or `--force` is never parsed as a CLI option and large path lists cannot
+ * exceed ARG_MAX (E2BIG) at the process boundary.
+ * @param {string} root - Repository root
+ * @param {Array<string>} files - Paths to stage
+ * @param {{git?: import('simple-git').SimpleGit}} [options]
+ * @returns {Promise<Array<string>>} The staged paths
+ */
+export async function stageReviewedFiles(
+  root,
+  files,
+  { git = simpleGit(root) } = {},
+) {
+  return stageFiles({ git, files });
+}
+
+/**
  * Stages changes and executes a validated commit using git skill scripts.
+ * Explicit paths are staged and committed in process via the skill's `stageFiles` and
+ * `createCommit` (which commits through a NUL pathspec file), so no path is ever passed as
+ * a CLI argument. Without explicit paths, stage-files.js and commit.js run as scripts.
  * @param {string} commitMessage
  * @param {string} [targetRepoRoot]
- * @param {Array<string>} [filesToStage] - Specific files to stage (defaults to ['--all', '--include-untracked'])
+ * @param {Array<string>} [filesToStage] - Specific files to stage (defaults to all modified and untracked files)
  * @returns {Promise<{stdout: string, stderr: string}>}
  */
-async function stageAndCommit(
+export async function stageAndCommit(
   commitMessage,
   targetRepoRoot,
   filesToStage = null,
@@ -204,27 +229,37 @@ async function stageAndCommit(
     );
   }
 
+  if (filesToStage) {
+    const git = simpleGit(root);
+    await stageReviewedFiles(root, filesToStage, { git });
+    const summary = await createCommit({
+      git,
+      message: commitMessage,
+      files: filesToStage,
+    });
+    return {
+      stdout: `✅ Commit successfully created on branch '${summary.branch}'! (${summary.commit})\n`,
+      stderr: "",
+    };
+  }
+
   const stageScript = path.join(
     root,
     ".gemini/skills/git/scripts/stage-files.js",
   );
-  const stageArgs =
-    filesToStage && filesToStage.length > 0
-      ? filesToStage
-      : ["--all", "--include-untracked"];
-  await execFileAsync(process.execPath, [stageScript, ...stageArgs], {
-    cwd: root,
-    maxBuffer: 10 * 1024 * 1024,
-    timeout: 60000,
-  });
+  await execFileAsync(
+    process.execPath,
+    [stageScript, "--all", "--include-untracked"],
+    {
+      cwd: root,
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: 60000,
+    },
+  );
   const commitScript = path.join(root, ".gemini/skills/git/scripts/commit.js");
-  const commitArgs = ["-m", commitMessage];
-  if (filesToStage && filesToStage.length > 0) {
-    commitArgs.push("--files", ...filesToStage);
-  }
   const { stdout, stderr } = await execFileAsync(
     process.execPath,
-    [commitScript, ...commitArgs],
+    [commitScript, "-m", commitMessage],
     {
       cwd: root,
       maxBuffer: 10 * 1024 * 1024,
@@ -1262,15 +1297,7 @@ ${activePlanContent}
               for (const file of filesToStage) {
                 reviewScopeFiles.add(file);
               }
-              const stageScript = path.join(
-                root,
-                ".gemini/skills/git/scripts/stage-files.js",
-              );
-              await execFileAsync(
-                process.execPath,
-                [stageScript, ...filesToStage],
-                { cwd: root },
-              );
+              await stageReviewedFiles(root, filesToStage);
             }
           }
           : null,
@@ -1285,13 +1312,13 @@ ${activePlanContent}
           : DEFAULT_IMPLEMENTER_INSTRUCTIONS,
       sessionRunner: runAgentSession,
       validator: (args) =>
+        // DEFAULT_QA_COMMANDS run lint.js/test.js all with process.execPath rather than
+        // whichever `node` is first on PATH. validationCommands below is only prompt text
+        // for the agent, which runs the commands in its own shell.
         runQAPipeline({
           ...args,
           fix: false,
-          commands: [
-            "node .gemini/skills/code-validation/scripts/lint.js all",
-            "node .gemini/skills/code-validation/scripts/test.js all",
-          ],
+          commands: [...DEFAULT_QA_COMMANDS],
         }),
       validationCommands: [
         "node .gemini/skills/code-validation/scripts/lint.js all",
@@ -1339,16 +1366,7 @@ ${activePlanContent}
           reviewScopeFiles.add(file);
         }
         try {
-          await execFileAsync(
-            process.execPath,
-            [
-              path.join(repoRoot, ".gemini/skills/git/scripts/stage-files.js"),
-              ...filesToStage,
-            ],
-            {
-              cwd: repoRoot,
-            },
-          );
+          await stageReviewedFiles(repoRoot, filesToStage);
         } catch (err) {
           const errText =
             typeof err === "string"
