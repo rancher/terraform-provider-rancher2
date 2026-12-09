@@ -15,5 +15,151 @@ jobs:
       issues: write
       pull-requests: write
       actions: read
-    uses: rancher/terraform-provider-rancher2/.github/workflows/release-please.yml@main
-    secrets: inherit
+    steps:
+      - name: "Checkout Repository"
+        id: checkout-repository
+        # https://github.com/actions/checkout/releases
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          ref: "main"
+
+      - name: "Check Author"
+        id: check-user-in-maintainers
+        if: github.event_name == 'workflow_dispatch' && !contains(inputs.tag, 'rc')
+        # https://github.com/actions/github-script/releases
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAINTAINERS: ${{ vars.TERRAFORM_MAINTAINERS }}
+          SCRIPT_MODE: check-maintainer
+        with:
+          script: |
+            const scriptPath = `${process.env.GITHUB_WORKSPACE}/.github/workflows/scripts/releases.js`;
+            const { default: script } = await import(scriptPath);
+            const isMaintainer = await script({github, context, core, process});
+            if (!isMaintainer) {
+              core.setFailed(`User ${context.actor} is not authorized to trigger this workflow.`);
+            }
+
+      - name: "Verify Tag"
+        id: verify-tag
+        # https://github.com/actions/github-script/releases
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TAG: ${{ inputs.tag }}
+          BRANCH: ${{ inputs.branch }}
+          SCRIPT_MODE: verify-tag
+        with:
+          script: |
+            const scriptPath = `${process.env.GITHUB_WORKSPACE}/.github/workflows/scripts/releases.js`;
+            const { default: script } = await import(scriptPath);
+            await script({ github, context, core, process });
+
+      - name: "Create and Push Tag with Git"
+        id: create-push-tag
+        if: github.event_name == 'workflow_dispatch'
+        # https://github.com/actions/github-script/releases
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+          BRANCH: ${{ inputs.branch }}
+          DEFAULT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          SCRIPT_MODE: dispatch-tag
+        with:
+          script: |
+            const scriptPath = `${process.env.GITHUB_WORKSPACE}/.github/workflows/scripts/releases.js`;
+            const { default: script } = await import(scriptPath);
+            await script({ github, context, core, process });
+
+      - name: "Check out new tag into a new directory"
+        id: checkout-new-tag
+        # https://github.com/actions/checkout/releases
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.tag }}
+          path: tags/${{ inputs.tag }}
+
+      - name: "Prepare Registry Manifest"
+        id: prepare-registry-manifest
+        # https://github.com/actions/github-script/releases
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TAG: ${{ inputs.tag }}
+          SCRIPT_MODE: prepare-manifest
+        with:
+          script: |
+            const scriptPath = `${process.env.GITHUB_WORKSPACE}/.github/workflows/scripts/releases.js`;
+            const { default: script } = await import(scriptPath);
+            await script({ github, context, core, process });
+
+      - name: "Retrieve GPG Credentials"
+        id: retrieve-gpg-credentials
+        # https://github.com/rancher-eio/read-vault-secrets/commits
+        uses: rancher-eio/read-vault-secrets@dfae8acd43a9e170fca5f90168da22f814fe4e9a # main
+        with:
+          secrets: |
+            secret/data/github/repo/${{ github.repository }}/signing/gpg passphrase | GPG_PASSPHRASE ;
+            secret/data/github/repo/${{ github.repository }}/signing/gpg privateKeyId | GPG_KEY_ID ;
+            secret/data/github/repo/${{ github.repository }}/signing/gpg privateKey | GPG_KEY
+
+      - name: "Run GoReleaser"
+        id: run-goreleaser
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_KEY_ID: ${{ env.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ env.GPG_PASSPHRASE }}
+          GPG_KEY: ${{ env.GPG_KEY }}
+          TAG: ${{ inputs.tag }}
+          # Relative to the repository root, which is where nix-run.sh starts. Avoids
+          # having to name the workspace, whose path differs inside the container.
+          WORKING_DIR: tags/${{ inputs.tag }}
+          GORELEASER_CONFIG: ${{ contains(inputs.tag, 'rc') && '../../.goreleaser_rc.yml' || '../../.goreleaser.yml' }}
+          SKIP_VALIDATE: "true"
+        # The key must be imported by the same 'suse' user that nix-run.sh drops to,
+        # so goreleaser.sh does the import itself rather than a separate step as root.
+        run: .github/workflows/scripts/nix-run.sh bash .github/workflows/scripts/goreleaser.sh
+
+      - name: "Publish Stable Release"
+        id: publish-release
+        if: "!contains(inputs.tag, 'rc')"
+        # https://github.com/actions/github-script/releases
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERSION: ${{ inputs.tag }}
+          SCRIPT_MODE: publish-release
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const scriptPath = `${process.env.GITHUB_WORKSPACE}/.github/workflows/scripts/releases.js`;
+            const { default: script } = await import(scriptPath);
+            await script({ github, context, core, process });
+
+      - name: "Get Issues Token"
+        id: get-issues-token
+        if: "contains(inputs.tag, 'rc')"
+        # https://github.com/rancher-eio/read-vault-secrets/commits
+        uses: rancher-eio/read-vault-secrets@dfae8acd43a9e170fca5f90168da22f814fe4e9a # main
+        with:
+          # Token permissions: issues: write, project: write
+          secrets: |
+            github/token/rancher--terraform-provider-rancher2--issues--write token | GITHUB_ISSUES_TOKEN
+
+      - name: "Find Issues and Create Comments"
+        id: find-issues-create-comments
+        if: "contains(inputs.tag, 'rc')"
+        # https://github.com/actions/github-script/releases
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TAG: ${{ inputs.tag }}
+          BRANCH: ${{ inputs.branch }}
+          GITHUB_ISSUES_TOKEN: ${{ env.GITHUB_ISSUES_TOKEN }}
+          SCRIPT_MODE: rc-notify
+        with:
+          script: |
+            const scriptPath = `${process.env.GITHUB_WORKSPACE}/.github/workflows/scripts/releases.js`;
+            const { default: script } = await import(scriptPath);
+            await script({ github, context, core, process, getOctokit: typeof getOctokit === 'function' ? getOctokit : undefined });
