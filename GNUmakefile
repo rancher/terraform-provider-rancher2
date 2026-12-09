@@ -37,7 +37,10 @@ lint-workflows:
 	cd .github/workflows/scripts && \
 	while read -r file; do node --check "$$file"; done <<<"$$(find . -type f \( -name "*.js" \))"
 
-.PHONY: fmt lint lint-tests build install generate test testacc dt et clean lint-workflows
+lint-commit: # validate COMMIT_MSG like CI, eg. `COMMIT_MSG="dev: x" make lint-commit COMMIT_FILES_FILE=<nul-separated list>`
+	@COMMIT_FILES_FILE="$(COMMIT_FILES_FILE)" node .github/workflows/scripts/lint-commit.js
+
+.PHONY: fmt lint lint-tests build install generate test testacc dt et clean lint-workflows lint-commit
 
 # --- Standard targets added by gemini-dir-update ---
 unit:

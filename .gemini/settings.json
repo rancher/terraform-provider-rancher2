@@ -112,6 +112,6 @@
     "enabled": true
   },
   "project": {
-    "productPaths": ["rancher/", "rancher2/", "internal/"]
+    "productPaths": ["rancher/", "rancher2/", "internal/", "main.go"]
   }
 }
