@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { validatePrDescription } from "./validate-pr-description.js";
-import { runBackportIssues } from "./backports.js";
+import { runBackportIssues, updateIssueProjectStatus } from "./backports.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,7 +36,7 @@ export default async ({
       fsModule,
     });
   case "rc-notify":
-    return await runRcNotify({ github, context, core, process });
+    return await runRcNotify({ github, context, core, process, getOctokit });
   case "publish-release":
     return await runPublishRelease({ github, context, core, process });
   case "tracking-issue":
@@ -103,6 +103,7 @@ export async function runRcNotify({
   context,
   core,
   process = globalThis.process,
+  getOctokit,
 }) {
   let tagName =
     process?.env?.TAG ||
@@ -145,6 +146,27 @@ export async function runRcNotify({
     );
   }
 
+  // The workflow GITHUB_TOKEN cannot write to organization Projects V2, so the
+  // project status update needs a dedicated client built from GITHUB_ISSUES_TOKEN.
+  const issuesToken = process?.env?.GITHUB_ISSUES_TOKEN
+    ? process.env.GITHUB_ISSUES_TOKEN.trim()
+    : undefined;
+  const octokitFactory =
+    typeof getOctokit === "function"
+      ? getOctokit
+      : typeof github?.getOctokit === "function"
+        ? github.getOctokit.bind(github)
+        : undefined;
+  const issuesGithub =
+    issuesToken && typeof octokitFactory === "function"
+      ? octokitFactory(issuesToken)
+      : github;
+  if (issuesGithub === github) {
+    core?.warning?.(
+      "GITHUB_ISSUES_TOKEN or getOctokit is unavailable. Project status updates will use the default token and may fail.",
+    );
+  }
+
   core?.info?.(`RC Detected: ${tagName}`);
   core?.info?.(
     `Searching for open issues with labels: "${branchLabel}", "internal/backport", and "internal/merged"`,
@@ -172,7 +194,9 @@ export async function runRcNotify({
   const releaseUrl = `https://github.com/${owner}/${repo}/releases/tag/${tagName}`;
   const commentBody = `New Release Candidate Available for Validation: [${tagName}](${releaseUrl})\n\n`;
 
+  const targetStatus = "Ready for QA";
   let commentedCount = 0;
+  const statusNotUpdated = [];
   for (const issue of issues) {
     try {
       await github.rest.issues.createComment({
@@ -189,6 +213,22 @@ export async function runRcNotify({
           `Failed to comment on issue #${issue.number}: ${error.message}`,
         );
       }
+      continue;
+    }
+
+    // updateIssueProjectStatus never throws. It returns false when the issue was
+    // not moved, which covers GraphQL/permission failures as well as issues that
+    // are not on a project board. Track these so the run reports them.
+    const statusUpdated = await updateIssueProjectStatus({
+      github: issuesGithub,
+      owner,
+      repo,
+      issueNumber: issue.number,
+      targetStatus,
+      core,
+    });
+    if (!statusUpdated) {
+      statusNotUpdated.push(issue.number);
     }
   }
 
@@ -196,6 +236,16 @@ export async function runRcNotify({
     core?.info?.(`Success! Notified ${commentedCount} issues.`);
   } else {
     core?.info?.(`Notified ${commentedCount} of ${issues.length} issues.`);
+  }
+
+  if (statusNotUpdated.length > 0) {
+    core?.warning?.(
+      `Project status was not set to "${targetStatus}" for ${statusNotUpdated.length} of ${commentedCount} notified issues: ${statusNotUpdated.map((n) => `#${n}`).join(", ")}. Move them manually.`,
+    );
+  } else if (commentedCount > 0) {
+    core?.info?.(
+      `Set project status to "${targetStatus}" for ${commentedCount} issues.`,
+    );
   }
 }
 

@@ -1051,15 +1051,65 @@ test("runRcNotify - handles empty matching issues gracefully", async () => {
   assert.ok(loggedInfo.some((m) => m.includes("No matching issues found")));
 });
 
-test("runRcNotify - comments on matching issues with release url", async () => {
-  const loggedInfo = [];
-  const createdComments = [];
-  const mockGithub = {
+function createRcNotifyProjectGraphql({ failOn } = {}) {
+  const mutations = [];
+  const graphql = async (query, variables) => {
+    if (query.includes("getIssueProjectItems")) {
+      if (failOn === variables.issueNumber) {
+        throw new Error("Resource not accessible by integration");
+      }
+      return {
+        repository: {
+          issue: {
+            id: `issue-${variables.issueNumber}`,
+            projectItems: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  id: `item-${variables.issueNumber}`,
+                  project: {
+                    id: "proj-1",
+                    title: "Test Project",
+                    fields: {
+                      nodes: [
+                        {
+                          name: "Status",
+                          id: "field-1",
+                          options: [
+                            { name: "In Progress", id: "opt-progress" },
+                            { name: "Ready for QA", id: "opt-qa" },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+    if (query.includes("updateProjectV2ItemFieldValue")) {
+      mutations.push(variables);
+      return {
+        updateProjectV2ItemFieldValue: {
+          projectV2Item: { id: variables.itemId },
+        },
+      };
+    }
+    throw new Error(`Unexpected GraphQL query: ${query}`);
+  };
+  return { graphql, mutations };
+}
+
+function createRcNotifyGithub(issueNumbers, createdComments) {
+  return {
     paginate: async (endpoint, params) => {
       assert.match(params.q, /label:"release\/v15"/);
       assert.match(params.q, /label:"internal\/backport"/);
       assert.match(params.q, /label:"internal\/merged"/);
-      return [{ number: 101 }, { number: 102 }];
+      return issueNumbers.map((number) => ({ number }));
     },
     rest: {
       search: {
@@ -1071,24 +1121,140 @@ test("runRcNotify - comments on matching issues with release url", async () => {
         },
       },
     },
+    graphql: async () => {
+      throw new Error("default client must not be used for project updates");
+    },
   };
+}
+
+test("runRcNotify - comments with default client and sets Ready for QA with issues token client", async () => {
+  const loggedInfo = [];
+  const warnings = [];
+  const createdComments = [];
+  const issuesClient = createRcNotifyProjectGraphql();
+  const tokens = [];
   const mockCore = {
     info: (msg) => loggedInfo.push(msg),
-    setFailed: () => {},
+    warning: (msg) => warnings.push(msg),
+    setFailed: (msg) => assert.fail(`unexpected setFailed: ${msg}`),
   };
   await runRcNotify({
-    github: mockGithub,
+    github: createRcNotifyGithub([101, 102], createdComments),
+    context: {
+      repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    },
+    core: mockCore,
+    process: {
+      env: {
+        TAG: "v15.2.0-rc.1",
+        BRANCH: "release/v15",
+        GITHUB_ISSUES_TOKEN: " issues-token \n",
+      },
+    },
+    getOctokit: (token) => {
+      tokens.push(token);
+      return { graphql: issuesClient.graphql };
+    },
+  });
+  assert.deepStrictEqual(tokens, ["issues-token"]);
+  assert.strictEqual(createdComments.length, 2);
+  assert.strictEqual(createdComments[0].issue_number, 101);
+  assert.match(createdComments[0].body, /v15\.2\.0-rc\.1/);
+  assert.strictEqual(createdComments[1].issue_number, 102);
+  assert.deepStrictEqual(issuesClient.mutations, [
+    {
+      projectId: "proj-1",
+      itemId: "item-101",
+      fieldId: "field-1",
+      optionId: "opt-qa",
+    },
+    {
+      projectId: "proj-1",
+      itemId: "item-102",
+      fieldId: "field-1",
+      optionId: "opt-qa",
+    },
+  ]);
+  assert.deepStrictEqual(warnings, []);
+  assert.ok(loggedInfo.some((m) => m.includes("Notified 2 issues")));
+  assert.ok(
+    loggedInfo.some((m) =>
+      m.includes('Set project status to "Ready for QA" for 2 issues'),
+    ),
+  );
+});
+
+test("runRcNotify - warns and lists issues whose project status update failed", async () => {
+  const loggedInfo = [];
+  const warnings = [];
+  const createdComments = [];
+  const issuesClient = createRcNotifyProjectGraphql({ failOn: 102 });
+  const mockCore = {
+    info: (msg) => loggedInfo.push(msg),
+    warning: (msg) => warnings.push(msg),
+    setFailed: (msg) => assert.fail(`unexpected setFailed: ${msg}`),
+  };
+  await runRcNotify({
+    github: createRcNotifyGithub([101, 102], createdComments),
+    context: {
+      repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    },
+    core: mockCore,
+    process: {
+      env: {
+        TAG: "v15.2.0-rc.1",
+        BRANCH: "release/v15",
+        GITHUB_ISSUES_TOKEN: "issues-token",
+      },
+    },
+    getOctokit: () => ({ graphql: issuesClient.graphql }),
+  });
+  assert.strictEqual(createdComments.length, 2);
+  assert.strictEqual(issuesClient.mutations.length, 1);
+  assert.strictEqual(issuesClient.mutations[0].itemId, "item-101");
+  assert.ok(loggedInfo.some((m) => m.includes("Notified 2 issues")));
+  assert.ok(
+    warnings.some((m) =>
+      m.includes("Failed to update project status for issue #102"),
+    ),
+  );
+  assert.ok(
+    warnings.some(
+      (m) =>
+        m.includes("for 1 of 2 notified issues") &&
+        m.includes("#102") &&
+        !m.includes("#101"),
+    ),
+  );
+});
+
+test("runRcNotify - warns when GITHUB_ISSUES_TOKEN is missing", async () => {
+  const warnings = [];
+  const createdComments = [];
+  const mockCore = {
+    info: () => {},
+    warning: (msg) => warnings.push(msg),
+    setFailed: (msg) => assert.fail(`unexpected setFailed: ${msg}`),
+  };
+  await runRcNotify({
+    github: createRcNotifyGithub([101], createdComments),
     context: {
       repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
     },
     core: mockCore,
     process: { env: { TAG: "v15.2.0-rc.1", BRANCH: "release/v15" } },
+    getOctokit: () =>
+      assert.fail("getOctokit must not be called without a token"),
   });
-  assert.strictEqual(createdComments.length, 2);
-  assert.strictEqual(createdComments[0].issue_number, 101);
-  assert.match(createdComments[0].body, /v15\.2\.0-rc\.1/);
-  assert.strictEqual(createdComments[1].issue_number, 102);
-  assert.ok(loggedInfo.some((m) => m.includes("Notified 2 issues")));
+  assert.strictEqual(createdComments.length, 1);
+  assert.ok(
+    warnings.some((m) =>
+      m.includes("GITHUB_ISSUES_TOKEN or getOctokit is unavailable"),
+    ),
+  );
+  assert.ok(
+    warnings.some((m) => m.includes("for 1 of 1 notified issues: #101")),
+  );
 });
 
 test("runRcNotify - handles error on comment creation", async () => {
