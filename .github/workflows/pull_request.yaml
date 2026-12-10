@@ -513,6 +513,21 @@ jobs:
           repository: rancher/terraform-provider-rancher2
           ref: "main"
           path: .github-tools
+      - name: "Clear out GitHub Runner"
+        id: clear-runner
+        # https://github.com/actions/github-script/releases
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SCRIPT_MODE: clear-runner
+        with:
+          script: |
+            const fs = await import('node:fs');
+            let scriptPath = `${process.env.GITHUB_WORKSPACE}/.github/workflows/scripts/e2e.js`;
+            if (fs.existsSync(`${process.env.GITHUB_WORKSPACE}/.github-tools/.github/workflows/scripts/e2e.js`)) {
+              scriptPath = `${process.env.GITHUB_WORKSPACE}/.github-tools/.github/workflows/scripts/e2e.js`;
+            }
+            const { default: script } = await import(scriptPath);
+            await script({ github, context, core, process });
       - name: Ensure Docker socket permissions
         id: docker-perms
         run: |
