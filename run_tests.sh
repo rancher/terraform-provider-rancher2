@@ -9,6 +9,10 @@ cleanup_id=""
 wait_time=""
 slow_mode=false
 dirty_mode=false
+integration_mode=false
+integration_target=""
+integration_failed=false
+integration_started=false
 skip_build="${SKIP_BUILD:-false}"
 case "$skip_build" in [Tt][Rr][Uu][Ee] | 1 | [Yy][Ee][Ss]) skip_build=true ;; *) skip_build=false ;; esac
 max_attempts="${MAX_ATTEMPTS:-3}"
@@ -26,6 +30,22 @@ run_cleanup() {
     return 0
   fi
   cleanup_has_run=true
+
+  # Handle integration mode cleanup
+  if [ "$integration_mode" = true ] && [ "$integration_started" = true ]; then
+    if [ "$dirty_mode" = true ]; then
+      echo "Dirty mode enabled: skipping local Rancher cleanup."
+      return 0
+    fi
+    echo ""
+    echo "=== Integration Cleanup ==="
+    if [ -n "$wait_time" ] && [ "$integration_failed" = true ]; then
+      echo "Integration tests failed. Waiting $wait_time seconds before cleanup for investigation..."
+      sleep "$wait_time"
+    fi
+    bash "$REPO_ROOT/test/integration/scripts/local_rancher.sh" cleanup
+    return 0
+  fi
 
   # Skip if dirty mode or no identifier
   if [ "$dirty_mode" = true ] || [ -z "$IDENTIFIER" ]; then
@@ -62,10 +82,18 @@ run_cleanup() {
 trap run_cleanup EXIT INT TERM
 
 # Parse command line options
-while getopts ":rsdbt:p:f:g:c:w:a:" opt; do
+while getopts ":rsdbt:p:f:g:c:w:a:i:" opt; do
   case $opt in
     r) rerun_failed=true ;;
     b) skip_build=true ;;
+    i)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -i requires a target name (eg. 'all' or 'rancher2_cluster_v2')" >&2
+        exit 1
+      fi
+      integration_mode=true
+      integration_target="$OPTARG"
+      ;;
     t)
       if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
         echo "Error: Option -t requires a valid test name, got: '$OPTARG'" >&2
@@ -131,6 +159,7 @@ Options:
   -s              Run tests in slow mode (sequential, one at a time)
   -d              Skip cleanup (dirty mode)
   -b              Skip building provider binary (skip 'make build')
+  -i TARGET       Run local integration tests against local Rancher (eg. rancher2_cluster_v2 or 'all')
   -t TEST         Run specific test (eg. TestMatrix)
   -p PACKAGE      Run specific test package (eg. one)
   -f FIXTURE      Run specific fixture combination (eg. "sle-micro-61-canal-stable-one-rpm-ipv4")
@@ -140,7 +169,7 @@ Options:
   -a ATTEMPTS     Maximum test execution attempts (defaults to 3, or MAX_ATTEMPTS)
 
 Notes:
-  - Only one of -c, -t, -p, -f, or -g can be used at a time
+  - Only one of -c, -t, -p, -f, -g, or -i can be used at a time
   - The -b option corresponds to setting the SKIP_BUILD=true environment variable
   - The -f option sets the COMBO environment variable for fixture selection
   - The -g option sets the GROUP environment variable for fixture group selection
@@ -166,9 +195,10 @@ exclusive_count=0
 [ -n "$specific_package" ] && ((exclusive_count++))
 [ -n "$specific_fixture" ] && ((exclusive_count++))
 [ -n "$fixture_group" ] && ((exclusive_count++))
+[ "$integration_mode" = true ] && ((exclusive_count++))
 
 if [ $exclusive_count -gt 1 ]; then
-  echo "Error: Only one of -c, -t, -p, -f, or -g can be used at a time." >&2
+  echo "Error: Only one of -c, -t, -p, -f, -g, or -i can be used at a time." >&2
   exit 1
 fi
 
@@ -197,6 +227,10 @@ fi
 
 if [ "$skip_build" = true ]; then
   echo "Build: Disabled (skipping 'make build')"
+fi
+
+if [ "$integration_mode" = true ]; then
+  echo "Integration target: $integration_target"
 fi
 
 if [ -n "$specific_test" ]; then
@@ -253,6 +287,69 @@ fi
 export WAIT="$wait_time"
 if [ -n "$WAIT" ]; then
   echo "WAIT environment variable set to: $WAIT seconds"
+fi
+
+# Run integration tests if integration mode is enabled
+if [ "$integration_mode" = true ]; then
+  integration_started=true
+  echo "=== Running Local Integration Tests ==="
+
+  # Build provider binary unless skipped
+  if [ "$skip_build" = false ]; then
+    echo "Building provider binary..."
+    make -C "$REPO_ROOT" build
+  fi
+
+  # Deploy local Rancher if not reachable
+  echo "Checking local Rancher deployment..."
+  if ! curl -k -s -f -o /dev/null https://127.0.0.1.nip.io/ping 2>/dev/null; then
+    echo "Local Rancher is not running. Deploying via local_rancher.sh..."
+    bash "$REPO_ROOT/test/integration/scripts/local_rancher.sh" deploy
+  else
+    echo "Local Rancher is already running at https://127.0.0.1.nip.io"
+  fi
+
+  # Determine test targets
+  targets=()
+  if [ "$integration_target" = "all" ]; then
+    echo "Discovering integration test targets..."
+    while IFS= read -r target; do
+      [ -n "$target" ] && targets+=("$target")
+    done < <(node "$REPO_ROOT/test/integration/scripts/discover_tests.js" --names-only)
+  else
+    targets=("$integration_target")
+  fi
+
+  if [ ${#targets[@]} -eq 0 ]; then
+    echo "No integration test targets found."
+    exit 0
+  fi
+
+  echo "Integration targets to test: ${targets[*]}"
+
+  for target in "${targets[@]}"; do
+    echo ""
+    echo "--- Running Integration Test: $target ---"
+    if ! (cd "$REPO_ROOT/test" && TEST_TARGET="$target" go test -v -timeout=20m ./integration); then
+      echo "ERROR: Integration test failed for $target" >&2
+      integration_failed=true
+      if [ "$slow_mode" = false ]; then
+        break
+      fi
+    else
+      echo "✓ Integration test passed for $target"
+    fi
+  done
+
+  if [ "$integration_failed" = true ]; then
+    echo ""
+    echo "Integration tests failed." >&2
+    exit 1
+  fi
+
+  echo ""
+  echo "✓ All integration tests passed successfully!"
+  exit 0
 fi
 
 # Find the tests directory
