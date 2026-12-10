@@ -432,3 +432,119 @@ jobs:
             SCRIPT_DIR=".github/workflows/scripts"
           fi
           "$SCRIPT_DIR/nix-run.sh" go run "$SCRIPT_DIR/check_sensitive.go"
+
+  integration-setup:
+    name: "Integration Test Matrix Setup"
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/rancher/ci-image/nix:20260603-18
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tests: ${{ steps.discover.outputs.tests }}
+      has_tests: ${{ steps.discover.outputs.has_tests }}
+    steps:
+      - name: Checkout Repository
+        id: checkout-repository
+        # https://github.com/actions/checkout/releases
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+      - name: Checkout CI Tools from main
+        id: checkout-ci-tools
+        if: github.base_ref != 'main' && github.event.merge_group.base_ref != 'refs/heads/main'
+        # https://github.com/actions/checkout/releases
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: rancher/terraform-provider-rancher2
+          ref: "main"
+          path: .github-tools
+      - name: Discover Integration Tests
+        id: discover
+        run: |
+          if [ -d .github-tools/.github/workflows/scripts ]; then
+            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
+          else
+            SCRIPT_DIR=".github/workflows/scripts"
+          fi
+          "$SCRIPT_DIR/nix-run.sh" node test/integration/scripts/discover_tests.js
+
+  integration:
+    name: "Integration Test (${{ matrix.test.name }})"
+    needs:
+      - build
+      - integration-setup
+    if: github.event_name != 'merge_group' && needs.integration-setup.outputs.has_tests == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/rancher/ci-image/nix:20260603-18
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        test: ${{ fromJSON(needs.integration-setup.outputs.tests) }}
+    steps:
+      - name: Checkout Repository
+        id: checkout-repository
+        # https://github.com/actions/checkout/releases
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+      - name: Checkout CI Tools from main
+        id: checkout-ci-tools
+        if: github.base_ref != 'main' && github.event.merge_group.base_ref != 'refs/heads/main'
+        # https://github.com/actions/checkout/releases
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: rancher/terraform-provider-rancher2
+          ref: "main"
+          path: .github-tools
+      - name: Ensure Docker socket permissions
+        id: docker-perms
+        run: |
+          chmod 666 /var/run/docker.sock 2>/dev/null || true
+      - name: Build Provider Binary
+        id: build-provider
+        run: |
+          if [ -d .github-tools/.github/workflows/scripts ]; then
+            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
+          else
+            SCRIPT_DIR=".github/workflows/scripts"
+          fi
+          "$SCRIPT_DIR/nix-run.sh" make build
+      - name: Deploy Local Rancher
+        id: deploy-rancher
+        run: |
+          if [ -d .github-tools/.github/workflows/scripts ]; then
+            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
+          else
+            SCRIPT_DIR=".github/workflows/scripts"
+          fi
+          "$SCRIPT_DIR/nix-run.sh" bash test/integration/scripts/local_rancher.sh deploy
+      - name: Run Integration Test
+        id: run-test
+        env:
+          TEST_TARGET: ${{ matrix.test.path }}
+        run: |
+          if [ -d .github-tools/.github/workflows/scripts ]; then
+            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
+          else
+            SCRIPT_DIR=".github/workflows/scripts"
+          fi
+          "$SCRIPT_DIR/nix-run.sh" bash -c "cd test && go test -v -timeout=20m ./integration"
+      - name: Cleanup Local Rancher
+        id: cleanup-rancher
+        if: always()
+        run: |
+          if [ -d .github-tools/.github/workflows/scripts ]; then
+            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
+          else
+            SCRIPT_DIR=".github/workflows/scripts"
+          fi
+          "$SCRIPT_DIR/nix-run.sh" bash test/integration/scripts/local_rancher.sh --clean cleanup
