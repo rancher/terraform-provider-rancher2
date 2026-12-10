@@ -4,6 +4,19 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 /**
+ * Caller stub filenames inside .github/workflows on release branches.
+ * Must match ALLOWED_STUB_FILENAMES in setup-release-branch.js. It is
+ * duplicated here because backport-issues.yml loads this file standalone
+ * (fetched via the contents API), so sibling imports are not available.
+ */
+export const RELEASE_BRANCH_STUB_FILENAMES = new Set([
+  "pull_request.yaml",
+  "release.yml",
+  "e2e.yml",
+  "sync-release-manifest.yml",
+]);
+
+/**
  * Executes a git command asynchronously and extracts detailed stderr on failure.
  */
 async function runGit(args, options = {}) {
@@ -698,6 +711,29 @@ export async function runBackportPr({
           "-X",
           "theirs",
         ]);
+
+        // Release branches only carry caller stubs that delegate to @main.
+        // A '-X theirs' cherry-pick can replace a stub with main's full
+        // workflow, so refuse to push any backport that touches a stub.
+        const diffResult = await gitExec([
+          "diff",
+          "--name-only",
+          `origin/${targetBranch}`,
+          "HEAD",
+        ]);
+        const changedStubs = String(diffResult?.stdout ?? "")
+          .split("\n")
+          .map((file) => file.trim())
+          .filter((file) => {
+            const match = /^\.github\/workflows\/([^/]+)$/.exec(file);
+            return match && RELEASE_BRANCH_STUB_FILENAMES.has(match[1]);
+          });
+        if (changedStubs.length > 0) {
+          throw new Error(
+            `Backport would modify release branch caller stub(s): ${changedStubs.join(", ")}. Caller stubs on release branches delegate to @main and must not be changed by backports. Backport manually if a release branch change is required.`,
+          );
+        }
+
         await gitExec(["push", "origin", newBranchName]);
 
         core.info(

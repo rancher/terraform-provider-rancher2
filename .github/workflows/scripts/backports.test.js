@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  RELEASE_BRANCH_STUB_FILENAMES,
   runBackportIssues,
   runBackportPr,
   runMergeLabel,
@@ -9,6 +10,7 @@ import {
   transitionProjectItemsStatus,
   updateIssueProjectStatus,
 } from "./backports.js";
+import { ALLOWED_STUB_FILENAMES } from "./setup-release-branch.js";
 
 function createMockCore() {
   return {
@@ -3833,6 +3835,150 @@ test("runBackportPr - posts summary comment to tracking issue when backport PRs 
   assert.ok(createdComment.body.includes("release/v15"));
   assert.ok(createdComment.body.includes("#1042"));
   assert.ok(createdComment.body.includes("/checks"));
+});
+
+test("RELEASE_BRANCH_STUB_FILENAMES matches setup-release-branch ALLOWED_STUB_FILENAMES", () => {
+  assert.deepStrictEqual(
+    [...RELEASE_BRANCH_STUB_FILENAMES].sort(),
+    [...ALLOWED_STUB_FILENAMES].sort(),
+  );
+});
+
+function createStubGuardScenario(diffOutput) {
+  const gitCalls = [];
+  const createdPrs = [];
+  const mockGitExec = async (args) => {
+    gitCalls.push(args);
+    if (args[0] === "diff") {
+      return { stdout: diffOutput, stderr: "" };
+    }
+    return { stdout: "", stderr: "" };
+  };
+  const mockGithub = {
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: async () => ({
+          data: [
+            {
+              number: 42,
+              title: "fix: something",
+              base: { ref: "main" },
+              merged_at: "2026-10-01T00:00:00Z",
+              body: "PR body\n\n- Addresses: #2000",
+            },
+          ],
+        }),
+      },
+      pulls: {
+        create: async (params) => {
+          createdPrs.push(params);
+          return {
+            data: {
+              number: 1042,
+              node_id: "PR_node_id",
+              html_url:
+                "https://github.com/rancher/terraform-provider-rancher2/pull/1042",
+            },
+          };
+        },
+      },
+      issues: {
+        addLabels: async () => ({}),
+        addAssignees: async () => ({}),
+        createComment: async () => ({ data: {} }),
+      },
+    },
+    graphql: async () => ({}),
+    request: async (endpoint) => {
+      if (endpoint === "GET /search/issues") {
+        return {
+          data: {
+            items: [
+              {
+                number: 2000,
+                title: "Tracking issue 2000",
+                labels: [
+                  { name: "internal/tracking" },
+                  { name: "release/v15" },
+                ],
+                body: "<!-- tracking-pr: #42 -->",
+                pull_request: null,
+              },
+            ],
+          },
+        };
+      }
+      if (
+        endpoint ===
+        "GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        return {
+          data: [
+            {
+              number: 2001,
+              title: "[release/v15] Sub issue",
+              labels: [{ name: "release/v15" }],
+            },
+          ],
+        };
+      }
+      if (endpoint === "POST /graphql") {
+        return { data: {} };
+      }
+      throw new Error(`Unexpected endpoint: ${endpoint}`);
+    },
+  };
+  const args = {
+    github: mockGithub,
+    context: {
+      repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    },
+    core: createMockCore(),
+    process: { env: { MERGE_COMMIT_SHA: "sha_stub_guard" } },
+    gitExec: mockGitExec,
+  };
+  return { args, gitCalls, createdPrs };
+}
+
+test("runBackportPr - fails backport without pushing when cherry-pick modifies a release branch caller stub", async () => {
+  const { args, gitCalls, createdPrs } = createStubGuardScenario(
+    ".github/workflows/release.yml\ninternal/foo.go\n",
+  );
+
+  await assert.rejects(
+    runBackportPr(args),
+    /Sub-issue #2001 \(release\/v15\): Backport would modify release branch caller stub\(s\): \.github\/workflows\/release\.yml\./,
+  );
+
+  const diffCall = gitCalls.find((c) => c[0] === "diff");
+  assert.deepStrictEqual(diffCall, [
+    "diff",
+    "--name-only",
+    "origin/release/v15",
+    "HEAD",
+  ]);
+  assert.ok(!gitCalls.some((c) => c[0] === "push"));
+  assert.strictEqual(createdPrs.length, 0);
+  assert.ok(gitCalls.some((c) => c[0] === "cherry-pick" && c[1] === "--abort"));
+  assert.ok(
+    gitCalls.some(
+      (c) => c[0] === "checkout" && c[1] === "main" && c[2] === "-f",
+    ),
+  );
+});
+
+test("runBackportPr - pushes and creates backport PR when no caller stub is modified", async () => {
+  const { args, gitCalls, createdPrs } = createStubGuardScenario(
+    "internal/foo.go\n.github/workflows/scripts/release.yml\n.github/workflows/scripts/backports.js\n",
+  );
+
+  await runBackportPr(args);
+
+  assert.ok(
+    gitCalls.some((c) => c[0] === "push" && c[2] === "backport-42-release-v15"),
+  );
+  assert.strictEqual(createdPrs.length, 1);
+  assert.strictEqual(createdPrs[0].base, "release/v15");
 });
 
 test("runMergeLabel - posts progression comment to tracking issue linking release-please PR", async () => {
