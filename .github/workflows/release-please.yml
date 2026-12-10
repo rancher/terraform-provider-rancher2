@@ -34,6 +34,21 @@ jobs:
           manifest-file: .release-please-manifest.json
           skip-github-pull-request: true
 
+  # Labels the merged issue internal/merged and sets Ready for QA. Must finish
+  # before release-rc, whose rc-notify step only comments on labeled issues.
+  merge-label:
+    name: "Label Merged Issues"
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pull-requests: read
+    # https://github.com/rancher/terraform-provider-rancher2/blob/main/.github/workflows/release-branch-merge.yml
+    uses: ./.github/workflows/release-branch-merge.yml
+    with:
+      branch: ${{ github.ref_name }}
+      sha: ${{ github.sha }}
+
   release:
     name: "Generate Full Release"
     needs:
@@ -217,10 +232,13 @@ jobs:
 
   release-rc:
     name: "Generate RC Release"
+    # merge-label is ordering only. !cancelled() lets the RC build proceed if
+    # labeling fails.
     needs:
       - release-please-release
       - release-please-pr
       - release-please-rc
+      - merge-label
     if: |
       !cancelled() &&
       needs.release-please-release.outputs.release_created != 'true' &&

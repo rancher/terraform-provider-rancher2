@@ -33,6 +33,8 @@ function createMockCore() {
   };
 }
 
+const noSleep = async () => {};
+
 test("runBackportPr - finds tracking issue and resolves via PR body addressed issue in O(1)", async () => {
   const mockCore = createMockCore();
   const mockProcess = {
@@ -1551,6 +1553,7 @@ test("runMergeLabel - resolves PR from SHA via listPullRequestsAssociatedWithCom
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: {} },
@@ -1599,6 +1602,7 @@ test("runMergeLabel - skips unmerged PR when resolving via SHA", async () => {
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: {} },
@@ -1608,6 +1612,185 @@ test("runMergeLabel - skips unmerged PR when resolving via SHA", async () => {
   assert.ok(
     core.infoMessages.some((msg) =>
       msg.includes("No pull request found for merge-label; skipping."),
+    ),
+  );
+});
+
+test("runMergeLabel - retries SHA lookup when the merged PR is not yet associated", async () => {
+  const addedLabels = [];
+  const delays = [];
+  let lookups = 0;
+  const mockGithub = {
+    paginate: async (fn, params) => {
+      assert.strictEqual(params.commit_sha, "fresh-sha");
+      lookups++;
+      if (lookups === 1) {
+        return [];
+      }
+      return [
+        {
+          number: 777,
+          state: "closed",
+          merged_at: "2026-12-10T00:00:00Z",
+          base: { ref: "release/v16" },
+          body: "Addresses #686",
+        },
+      ];
+    },
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: () => {},
+      },
+      issues: {
+        get: async () => ({
+          data: {
+            pull_request: null,
+            labels: [{ name: "internal/backport" }],
+          },
+        }),
+        addLabels: async (params) => {
+          addedLabels.push(params);
+        },
+      },
+    },
+  };
+
+  const core = createMockCore();
+  const context = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    payload: {},
+  };
+
+  await runMergeLabel({
+    github: mockGithub,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    context,
+    core,
+    process: { env: { SHA: "fresh-sha", BRANCH: "release/v16" } },
+  });
+
+  assert.strictEqual(lookups, 2);
+  assert.deepStrictEqual(delays, [3000]);
+  assert.strictEqual(addedLabels.length, 1);
+  assert.strictEqual(addedLabels[0].issue_number, 686);
+  assert.deepStrictEqual(addedLabels[0].labels, ["internal/merged"]);
+  assert.ok(
+    core.infoMessages.some((msg) =>
+      msg.includes(
+        "Attempt 1/5 for SHA fresh-sha: no merged PR associated yet",
+      ),
+    ),
+  );
+});
+
+test("runMergeLabel - stops retrying SHA lookup after maxAttempts with exponential delays", async () => {
+  const delays = [];
+  let lookups = 0;
+  let addLabelsCalled = false;
+  const mockGithub = {
+    paginate: async () => {
+      lookups++;
+      return [];
+    },
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: () => {},
+      },
+      issues: {
+        addLabels: async () => {
+          addLabelsCalled = true;
+        },
+      },
+    },
+  };
+
+  const core = createMockCore();
+  const context = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    payload: {},
+  };
+
+  await runMergeLabel({
+    github: mockGithub,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    context,
+    core,
+    process: { env: { SHA: "never-sha", BRANCH: "main" } },
+  });
+
+  assert.strictEqual(lookups, 5);
+  assert.deepStrictEqual(delays, [3000, 6000, 12000, 24000]);
+  assert.strictEqual(addLabelsCalled, false);
+  assert.ok(
+    core.infoMessages.some((msg) =>
+      msg.includes(
+        "No merged PR associated with SHA never-sha after 5 attempts.",
+      ),
+    ),
+  );
+  assert.ok(
+    core.infoMessages.some((msg) =>
+      msg.includes("No pull request found for merge-label; skipping."),
+    ),
+  );
+});
+
+test("runMergeLabel - warns after maxAttempts when SHA lookup keeps failing", async () => {
+  const delays = [];
+  let lookups = 0;
+  const mockGithub = {
+    paginate: async () => {
+      lookups++;
+      throw new Error("API rate limit exceeded");
+    },
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: () => {},
+      },
+      issues: {
+        addLabels: async () => {
+          assert.fail("addLabels should not be called");
+        },
+      },
+    },
+  };
+
+  const core = createMockCore();
+  const context = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    payload: {},
+  };
+
+  await runMergeLabel({
+    github: mockGithub,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    maxAttempts: 3,
+    initialDelayMs: 10,
+    context,
+    core,
+    process: { env: { SHA: "error-sha", BRANCH: "main" } },
+  });
+
+  assert.strictEqual(lookups, 3);
+  assert.deepStrictEqual(delays, [10, 20]);
+  assert.ok(
+    core.infoMessages.some((msg) =>
+      msg.includes(
+        "Attempt 1/3 for SHA error-sha: lookup failed: API rate limit exceeded",
+      ),
+    ),
+  );
+  assert.ok(
+    core.warningMessages.some((msg) =>
+      msg.includes(
+        "Could not fetch PR associated with SHA error-sha after 3 attempts: API rate limit exceeded",
+      ),
     ),
   );
 });
@@ -1819,6 +2002,7 @@ test("runMergeLabel - prioritizes PR matching target branch when multiple PRs as
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "release/v15" } },
@@ -1888,6 +2072,7 @@ test("runMergeLabel - falls back to fetching PR by number from workflow_run.pull
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "release/v15" } },
@@ -1944,6 +2129,7 @@ test("runMergeLabel - normalizes branch prefix (refs/heads/) when matching assoc
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "refs/heads/release/v15" } },
@@ -2021,6 +2207,7 @@ test("runMergeLabel - checks subsequent pull_requests candidates if earlier ones
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "release/v15" } },
@@ -2120,6 +2307,7 @@ test("runMergeLabel - falls back to direct listPullRequestsAssociatedWithCommit 
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "release/v15" } },
@@ -2180,6 +2368,7 @@ test("runMergeLabel - normalizes candidate base.ref prefix when matching PR from
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "refs/heads/release/v15" } },
@@ -2319,6 +2508,7 @@ test("runMergeLabel - uses candidate.body directly from workflow_run.pull_reques
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: {} },
@@ -2378,6 +2568,7 @@ test("runMergeLabel - handles null and sparse entries in pulls and pull_requests
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { SHA: "commit-sparse-sha", BRANCH: "release/v15" } },
@@ -4029,6 +4220,7 @@ test("runMergeLabel - posts progression comment to tracking issue linking releas
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context: mockContext,
     core: mockCore,
     process: { env: {} },
@@ -4431,6 +4623,7 @@ test("runMergeLabel - updates project status to Ready for QA when labeling issue
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context: mockContext,
     core: mockCore,
     process: { env: {} },

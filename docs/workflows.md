@@ -188,12 +188,14 @@ This map provides the detailed execution flow for CI/CD workflow maintainers, sh
                          ▼                                                 ▼
              [Merge into release/v15]                          [Merge into release/v16]
                          │                                                 │
-                         ├──► [release-branch-merge.yml]                   ├──► [release-branch-merge.yml]
-                         │         │                                       │         │
-                         │         ├──► calls backports.js (merge-label)   │         ├──► calls backports.js (merge-label)
-                         │         └──► Project 73: "Ready for QA"         │         └──► Project 73: "Ready for QA"
-                         │                                                 │
                          └──► [release-please.yml] (on push)               └──► [release-please.yml] (on push)
+                                   │                                                 │
+                                   ├──► merge-label                                  ├──► merge-label
+                                   │         │                                       │         │
+                                   │         └──► [release-branch-merge.yml]         │         └──► [release-branch-merge.yml]
+                                   │                   │                             │                   │
+                                   │                   ├──► adds internal/merged     │                   ├──► adds internal/merged
+                                   │                   └──► sets "Ready for QA"      │                   └──► sets "Ready for QA"
                                    │                                                 │
                                    ├──► release-please-pr (PR Only)                  ├──► release-please-pr (PR Only)
                                    │         │                                       │         │
@@ -209,7 +211,8 @@ This map provides the detailed execution flow for CI/CD workflow maintainers, sh
                                              ├──► tags v15.1.0-rc.1                            ├──► tags v16.0.0-rc.1
                                              └──► dispatches [release.yml]                     └──► dispatches [release.yml]
                                                        │                                                 │
-                                                       └──► calls goreleaser.sh                          └──► calls goreleaser.sh
+                                                       ├──► calls goreleaser.sh                          ├──► calls goreleaser.sh
+                                                       └──► rc-notify comments RC tag                    └──► rc-notify comments RC tag
                                                                                                │
                                                                                                ▼
                                                                                  [QA tests RC & closes sub-issues]
@@ -377,8 +380,8 @@ The QA Engineer validates bug fixes and new features on specific Rancher version
    - The parent tracking issue remains assigned to the functional team.
    - The backport sub-issue is initially unassigned.
 2. **Transition to "Ready for QA"**:
-   - When the developer's backport PR merges into `release/v15`, `release-branch-merge.yml` automatically sets the backport sub-issue status on [Rancher2 Terraform Project](https://github.com/orgs/rancher/projects/73) to **`Ready for QA`**.
-   - `release-please.yml` automatically detects the merge, tags the next Release Candidate (e.g. `v15.2.0-rc.1`), and triggers `release.yml` to publish compiled provider binaries.
+   - When the developer's backport PR merges into `release/v15`, `release-please.yml` calls `release-branch-merge.yml`, which sets the backport sub-issue status on [Rancher2 Terraform Project](https://github.com/orgs/rancher/projects/73) to **`Ready for QA`**.
+   - `release-please.yml` then tags the next Release Candidate (e.g. `v15.2.0-rc.1`), triggers `release.yml` to publish compiled provider binaries, and comments the RC tag on the sub-issue.
 3. **Execution**:
    - The QA engineer filters [Rancher2 Terraform Project](https://github.com/orgs/rancher/projects/73) for items in **`Ready for QA`**.
    - Picks up the unassigned backport sub-issue and assigns themselves.
@@ -539,15 +542,16 @@ Below is the technical reference for each workflow residing in `.github/workflow
 
 #### `release-branch-merge.yml`
 
-- **Goal**: Detect merges on `release/v*`, label addressed issues with `internal/merged`, and transition issue status to `Ready for QA`.
-- **Triggers**: `workflow_run` (`Release`, `Release Please` on `release/v*`), `workflow_dispatch`.
-- **Permissions**: `contents: read`.
+- **Goal**: Label issues addressed by a `release/v*` merge with `internal/merged` and transition issue status to `Ready for QA`.
+- **Triggers**: `workflow_call` (from `release-please.yml`), `workflow_dispatch` (manual rerun).
+- **Permissions**: `contents: read`, `id-token: write`, `issues: write`, `pull-requests: read`.
 - **Script**: `.github/workflows/scripts/backports.js` (`SCRIPT_MODE: merge-label`).
 - **Key Behaviors**:
-  - Resolves PR associated with the merge commit.
+  - Resolves PR associated with the merge commit. Retries the lookup up to 5 times (3s delay, doubling) because GitHub can take a few seconds to associate a fresh merge commit with its PR.
   - Finds referenced backport issues.
   - Adds label `internal/merged`.
   - Updates issue status to `Ready for QA`.
+  - Runs before the RC release so `rc-notify` finds the newly merged issue.
 
 #### `release-please.yml`
 
@@ -557,6 +561,9 @@ Below is the technical reference for each workflow residing in `.github/workflow
 - **Scripts**: `.github/workflows/scripts/releases.js` (`prepare-rc`, `rc-notify`), `.github/workflows/scripts/sync-manifest.js`.
 - **Key Behaviors**:
   - Runs Google Release Please action to evaluate releases and manage staging PRs.
+  - **Merge Labeling** (`merge-label`):
+    - Calls `release-branch-merge.yml` on every push to label merged backport issues and set `Ready for QA`.
+    - `release-rc` depends on it, so `rc-notify` sees the label for the issue merged by the triggering push.
   - **Event-Driven Manifest Sync** (`sync-manifest-pr`):
     - Triggers automatically upon completion of `release-please-pr`.
     - Invokes `sync-manifest.js` to ensure `.release-please-manifest.json` and `release-please-config.json` anchors remain synchronized with published release tags.
@@ -690,7 +697,7 @@ All tracking and backport issues are tracked on [**Rancher2 Terraform Project**]
 
 1. **`Ready for QA`**:
    - **Trigger**: Merge of an automated backport PR into `release/v*`.
-   - **Handler**: `release-branch-merge.yml` -> `backports.js` (`runMergeLabel`).
+   - **Handler**: `release-please.yml` -> `release-branch-merge.yml` -> `backports.js` (`runMergeLabel`).
    - **Logic**: Adds issue to project if not already present, updates status field to `Ready for QA`.
 2. **`Ready For Release`**:
    - **Trigger**: Closure of a backport sub-issue by QA.
