@@ -1389,6 +1389,10 @@ export async function updateIssueProjectStatus({
 
 /**
  * merge-label: Adds internal/merged label to issues referenced in a merged PR body.
+ *
+ * The SHA lookup retries with exponential back-off because GitHub may not have
+ * associated a just-merged commit with its PR yet. release-please.yml runs this
+ * seconds after the push, and rc-notify depends on the label being present.
  */
 export async function runMergeLabel({
   github,
@@ -1396,6 +1400,9 @@ export async function runMergeLabel({
   core,
   process = globalThis.process,
   getOctokit,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  maxAttempts = 5,
+  initialDelayMs = 3000,
 }) {
   const owner = context?.repo?.owner || "rancher";
   const repo = context?.repo?.repo || "terraform-provider-rancher2";
@@ -1435,42 +1442,65 @@ export async function runMergeLabel({
         typeof github?.rest?.repos?.listPullRequestsAssociatedWithCommit ===
           "function")
     ) {
-      try {
-        const pulls =
-          typeof github?.paginate === "function"
-            ? await github.paginate(
-              github.rest?.repos?.listPullRequestsAssociatedWithCommit,
-              {
-                owner,
-                repo,
-                commit_sha: sha,
-              },
-            )
-            : (
-              await github.rest?.repos?.listPullRequestsAssociatedWithCommit({
-                owner,
-                repo,
-                commit_sha: sha,
-              })
-            )?.data || [];
-        const rawBranch = (
-          process?.env?.BRANCH ||
-          context?.payload?.workflow_run?.head_branch ||
-          ""
-        ).trim();
-        const branch = normalizeBranch(rawBranch);
-        pr =
-          pulls.find(
-            (p) =>
-              p?.state === "closed" &&
-              Boolean(p?.merged_at) &&
-              (!branch || normalizeBranch(p?.base?.ref) === branch),
-          ) ||
-          pulls.find((p) => p?.state === "closed" && Boolean(p?.merged_at));
-      } catch (err) {
-        if (core && typeof core.warning === "function") {
-          core.warning(
-            `Could not fetch PR associated with SHA ${sha}: ${err.message}`,
+      const rawBranch = (
+        process?.env?.BRANCH ||
+        context?.payload?.workflow_run?.head_branch ||
+        ""
+      ).trim();
+      const branch = normalizeBranch(rawBranch);
+      let delayMs = initialDelayMs;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        let lookupError;
+        try {
+          const pulls =
+            typeof github?.paginate === "function"
+              ? await github.paginate(
+                github.rest?.repos?.listPullRequestsAssociatedWithCommit,
+                {
+                  owner,
+                  repo,
+                  commit_sha: sha,
+                },
+              )
+              : (
+                await github.rest?.repos?.listPullRequestsAssociatedWithCommit(
+                  {
+                    owner,
+                    repo,
+                    commit_sha: sha,
+                  },
+                )
+              )?.data || [];
+          pr =
+            pulls.find(
+              (p) =>
+                p?.state === "closed" &&
+                Boolean(p?.merged_at) &&
+                (!branch || normalizeBranch(p?.base?.ref) === branch),
+            ) ||
+            pulls.find((p) => p?.state === "closed" && Boolean(p?.merged_at));
+        } catch (err) {
+          lookupError = err;
+        }
+        if (pr) {
+          break;
+        }
+        const reason = lookupError
+          ? `lookup failed: ${lookupError.message}`
+          : "no merged PR associated yet";
+        if (attempt < maxAttempts) {
+          core?.info?.(
+            `Attempt ${attempt}/${maxAttempts} for SHA ${sha}: ${reason}. Retrying in ${delayMs / 1000}s...`,
+          );
+          await sleep(delayMs);
+          delayMs *= 2;
+        } else if (lookupError) {
+          core?.warning?.(
+            `Could not fetch PR associated with SHA ${sha} after ${maxAttempts} attempts: ${lookupError.message}`,
+          );
+        } else {
+          core?.info?.(
+            `No merged PR associated with SHA ${sha} after ${maxAttempts} attempts.`,
           );
         }
       }
