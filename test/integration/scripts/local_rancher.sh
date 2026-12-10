@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-: "${RANCHER_VERSION:=v2.13.2}"
+: "${RANCHER_VERSION:=v2.16.0}"
 : "${CLUSTER_NAME:=local-rancher}"
 : "${K3S_IMAGE:=rancher/k3s:v1.33.8-k3s1}"
 : "${HTTP_PORT:=80}"
@@ -76,7 +76,7 @@ Options:
   --http-port, --http_port      Host HTTP port for k3d load balancer (default: 80, env: HTTP_PORT)
   --https-port, --https_port    Host HTTPS port for k3d load balancer (default: 443, env: HTTPS_PORT)
   --cluster-name, --cluster_name Name of the k3d cluster (default: local-rancher, env: CLUSTER_NAME)
-  --version                     Rancher Helm chart version (default: v2.13.2, env: RANCHER_VERSION)
+  --version                     Rancher Helm chart version (default: v2.16.0, env: RANCHER_VERSION)
   -h, --help                    Show this help message
 EOF
       exit 0
@@ -227,6 +227,7 @@ helm install rancher rancher-latest/rancher \
   --set hostname="$HOSTNAME" \
   --set bootstrapPassword=admin \
   --set replicas=1 \
+  --set image.tag="$RANCHER_VERSION" \
   --set rancherImageTag="$RANCHER_VERSION" \
   --set telemetry.enabled=false \
   --set ingress.tls.source=secret \
@@ -245,4 +246,3 @@ fi
 info "Rancher is deployed!"
 info "Access URL:          $API_URL"
 info "Bootstrap password:  admin"
-EOF

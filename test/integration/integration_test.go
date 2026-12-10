@@ -1,12 +1,17 @@
 package integration
 
 import (
+	"bytes"
+	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gruntwork-io/terratest/modules/git"
 	"github.com/gruntwork-io/terratest/modules/random"
@@ -14,6 +19,41 @@ import (
 	util "github.com/rancher/terraform-provider-rancher2/test"
 	"github.com/stretchr/testify/require"
 )
+
+// loginRancher logs into Rancher with local provider credentials and retrieves a token.
+func loginRancher(apiUrl, username, password string) (string, error) {
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+		Timeout: 30 * time.Second,
+	}
+	body, err := json.Marshal(map[string]string{
+		"username": username,
+		"password": password,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := client.Post(apiUrl+"/v3-public/localProviders/local?action=login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("login failed with status: %s", resp.Status)
+	}
+
+	var res struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return "", err
+	}
+	return res.Token, nil
+}
 
 // copyDirectory copies all files from src to dst.
 func copyDirectory(src, dst string) error {
@@ -109,19 +149,24 @@ func TestLocalRancherIntegration(t *testing.T) {
 
 	envVars := map[string]string{
 		"TF_CLI_CONFIG_FILE": terraformRcPath,
+		"RANCHER_URL":        apiUrl,
 		"RANCHER_API_URL":    apiUrl,
 		"RANCHER_INSECURE":   "true",
 	}
 
 	tokenKey := os.Getenv("RANCHER_TOKEN_KEY")
+	if tokenKey == "" {
+		bootstrapPassword := os.Getenv("RANCHER_BOOTSTRAP_PASSWORD")
+		if bootstrapPassword == "" {
+			bootstrapPassword = "admin"
+		}
+		token, err := loginRancher(apiUrl, "admin", bootstrapPassword)
+		if err == nil && token != "" {
+			tokenKey = token
+		}
+	}
 	if tokenKey != "" {
 		envVars["RANCHER_TOKEN_KEY"] = tokenKey
-	}
-	bootstrapPassword := os.Getenv("RANCHER_BOOTSTRAP_PASSWORD")
-	if bootstrapPassword != "" {
-		envVars["RANCHER_BOOTSTRAP_PASSWORD"] = bootstrapPassword
-	} else if tokenKey == "" {
-		envVars["RANCHER_BOOTSTRAP_PASSWORD"] = "admin"
 	}
 
 	terraformOptions := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
@@ -133,4 +178,12 @@ func TestLocalRancherIntegration(t *testing.T) {
 	defer terraform.Destroy(t, terraformOptions)
 
 	terraform.InitAndApply(t, terraformOptions)
+
+	// Validate expected outputs if present
+	if strings.Contains(exampleDir, "rancher2_cluster_v2") {
+		cpGracePeriod := terraform.Output(t, terraformOptions, "control_plane_drain_grace_period")
+		workerGracePeriod := terraform.Output(t, terraformOptions, "worker_drain_grace_period")
+		require.Equal(t, "-1", cpGracePeriod, "Expected control_plane_drain_grace_period to default to -1")
+		require.Equal(t, "-1", workerGracePeriod, "Expected worker_drain_grace_period to default to -1")
+	}
 }
