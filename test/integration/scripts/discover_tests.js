@@ -87,12 +87,13 @@ async function main() {
   }
 
   // GitHub Actions output integration
-  const githubOutput = process.env.GITHUB_OUTPUT;
+  const outputIdx = args.indexOf("--output");
+  const githubOutput = outputIdx !== -1 ? args[outputIdx + 1] : process.env.GITHUB_OUTPUT;
   if (githubOutput) {
     const matrixPayload = JSON.stringify(tests);
     await fs.appendFile(githubOutput, `tests=${matrixPayload}\n`);
     await fs.appendFile(githubOutput, `has_tests=${tests.length > 0}\n`);
-    process.stdout.write(`\nAppended matrix outputs to $GITHUB_OUTPUT\n`);
+    process.stdout.write(`\nAppended matrix outputs to ${githubOutput}\n`);
   }
 }
 

@@ -469,7 +469,14 @@ jobs:
           else
             SCRIPT_DIR=".github/workflows/scripts"
           fi
-          "$SCRIPT_DIR/nix-run.sh" node test/integration/scripts/discover_tests.js
+          "$SCRIPT_DIR/nix-run.sh" node test/integration/scripts/discover_tests.js --output "$GITHUB_OUTPUT"
+          TESTS=$("$SCRIPT_DIR/nix-run.sh" node test/integration/scripts/discover_tests.js --json | tr -d '\n')
+          echo "tests=$TESTS" >> "$GITHUB_OUTPUT"
+          if [ "$TESTS" != "[]" ]; then
+            echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+          fi
 
   integration:
     name: "Integration Test (${{ matrix.test.name }})"
@@ -480,6 +487,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/rancher/ci-image/nix:20260603-18
+      options: --network host
       volumes:
         - /var/run/docker.sock:/var/run/docker.sock
     timeout-minutes: 30
