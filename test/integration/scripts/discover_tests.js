@@ -87,13 +87,16 @@ async function main() {
   }
 
   // GitHub Actions output integration
-  const outputIdx = args.indexOf("--output");
-  const githubOutput = outputIdx !== -1 ? args[outputIdx + 1] : process.env.GITHUB_OUTPUT;
+  const githubOutput = process.env.GITHUB_OUTPUT;
   if (githubOutput) {
-    const matrixPayload = JSON.stringify(tests);
-    await fs.appendFile(githubOutput, `tests=${matrixPayload}\n`);
-    await fs.appendFile(githubOutput, `has_tests=${tests.length > 0}\n`);
-    process.stdout.write(`\nAppended matrix outputs to ${githubOutput}\n`);
+    try {
+      const matrixPayload = JSON.stringify(tests);
+      await fs.appendFile(githubOutput, `tests=${matrixPayload}\n`);
+      await fs.appendFile(githubOutput, `has_tests=${tests.length > 0}\n`);
+      process.stdout.write(`\nAppended matrix outputs to ${githubOutput}\n`);
+    } catch {
+      // In containers running as a non-root user, $GITHUB_OUTPUT might not be writable directly
+    }
   }
 }
 

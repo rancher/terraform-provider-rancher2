@@ -469,7 +469,6 @@ jobs:
           else
             SCRIPT_DIR=".github/workflows/scripts"
           fi
-          "$SCRIPT_DIR/nix-run.sh" node test/integration/scripts/discover_tests.js --output "$GITHUB_OUTPUT"
           TESTS=$("$SCRIPT_DIR/nix-run.sh" node test/integration/scripts/discover_tests.js --json | tr -d '\n')
           echo "tests=$TESTS" >> "$GITHUB_OUTPUT"
           if [ "$TESTS" != "[]" ]; then
