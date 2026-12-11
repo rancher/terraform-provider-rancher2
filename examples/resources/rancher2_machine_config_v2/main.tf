@@ -1,22 +1,19 @@
 terraform {
-  required_version = "~> v1.14.8"
+  required_version = ">= 1.5.0"
 
   required_providers {
     rancher2 = {
-      source  = "terraform.local/local/rancher2"
-      version = "0.0.0-dev"
+      source  = "rancher/rancher2"
+      version = ">= 0.0.0"
     }
   }
 }
 
 provider "rancher2" {
-  api_url    = "https://rancher.example.com"
-  insecure   = true
-  access_key = "token-*****"
-  secret_key = "*************************************************"
+  insecure = true
 }
 
-resource "rancher2_machine_config_v2" "foo-harvester-v2" {
+resource "rancher2_machine_config_v2" "foo_harvester_v2" {
   generate_name = "foo-harvester-v2"
 
   harvester_config {

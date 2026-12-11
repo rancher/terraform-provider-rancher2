@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// loginRancher logs into Rancher with local provider credentials and retrieves a token.
+// loginRancher logs into Rancher with local provider credentials and retrieves a token with retries.
 func loginRancher(apiUrl, username, password string) (string, error) {
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -36,23 +36,35 @@ func loginRancher(apiUrl, username, password string) (string, error) {
 		return "", err
 	}
 
-	resp, err := client.Post(apiUrl+"/v3-public/localProviders/local?action=login", "application/json", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
+	var lastErr error
+	for attempt := 1; attempt <= 12; attempt++ {
+		resp, err := client.Post(apiUrl+"/v3-public/localProviders/local?action=login", "application/json", bytes.NewReader(body))
+		if err != nil {
+			lastErr = err
+			time.Sleep(5 * time.Second)
+			continue
+		}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("login failed with status: %s", resp.Status)
-	}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("login failed with status: %s", resp.Status)
+			time.Sleep(5 * time.Second)
+			continue
+		}
 
-	var res struct {
-		Token string `json:"token"`
+		var res struct {
+			Token string `json:"token"`
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(&res)
+		resp.Body.Close()
+		if decodeErr != nil {
+			lastErr = decodeErr
+			time.Sleep(5 * time.Second)
+			continue
+		}
+		return res.Token, nil
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return "", err
-	}
-	return res.Token, nil
+	return "", fmt.Errorf("failed to login after 12 attempts: %w", lastErr)
 }
 
 // copyDirectory copies all files from src to dst.
@@ -161,13 +173,11 @@ func TestLocalRancherIntegration(t *testing.T) {
 			bootstrapPassword = "admin"
 		}
 		token, err := loginRancher(apiUrl, "admin", bootstrapPassword)
-		if err == nil && token != "" {
-			tokenKey = token
-		}
+		require.NoError(t, err, "Failed to authenticate with Rancher API at %s", apiUrl)
+		require.NotEmpty(t, token, "Rancher login returned an empty token")
+		tokenKey = token
 	}
-	if tokenKey != "" {
-		envVars["RANCHER_TOKEN_KEY"] = tokenKey
-	}
+	envVars["RANCHER_TOKEN_KEY"] = tokenKey
 
 	terraformOptions := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: testDir,

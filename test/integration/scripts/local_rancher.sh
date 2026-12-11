@@ -234,6 +234,7 @@ helm install rancher rancher-latest/rancher \
   --set ingress.tls.secretName=tls-rancher-ingress \
   --set ingress.ingressClassName=traefik \
   --wait \
+  --timeout 15m \
   --debug
 
 rm -f cert.pem key.pem traefik-values.yaml
