@@ -99,10 +99,10 @@ cleanup() {
   k3d cluster delete "$CLUSTER_NAME" 2>/dev/null || true
 
   if [ "$CLEAN" = "true" ] || [ "$CI" = "true" ]; then
-    info "Pruning Docker containers and volumes..."
-    DOCKERPS=$(docker ps -q 2>/dev/null || true)
+    info "Pruning Docker containers and volumes for cluster: $CLUSTER_NAME..."
+    DOCKERPS=$(docker ps -q --filter "name=k3d-${CLUSTER_NAME}" 2>/dev/null || true)
     if [ -n "$DOCKERPS" ]; then
-      info "Stopping Docker containers..."
+      info "Stopping Docker containers for cluster $CLUSTER_NAME..."
       echo "$DOCKERPS" | xargs -r docker container stop 2>/dev/null || true
     fi
     docker system prune -af 2>/dev/null || true

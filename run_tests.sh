@@ -12,7 +12,7 @@ dirty_mode=false
 integration_mode=false
 integration_target=""
 integration_failed=false
-integration_started=false
+deployed_rancher=false
 skip_build="${SKIP_BUILD:-false}"
 case "$skip_build" in [Tt][Rr][Uu][Ee] | 1 | [Yy][Ee][Ss]) skip_build=true ;; *) skip_build=false ;; esac
 max_attempts="${MAX_ATTEMPTS:-3}"
@@ -32,7 +32,7 @@ run_cleanup() {
   cleanup_has_run=true
 
   # Handle integration mode cleanup
-  if [ "$integration_mode" = true ] && [ "$integration_started" = true ]; then
+  if [ "$integration_mode" = true ] && [ "$deployed_rancher" = true ]; then
     if [ "$dirty_mode" = true ]; then
       echo "Dirty mode enabled: skipping local Rancher cleanup."
       return 0
@@ -291,7 +291,6 @@ fi
 
 # Run integration tests if integration mode is enabled
 if [ "$integration_mode" = true ]; then
-  integration_started=true
   echo "=== Running Local Integration Tests ==="
 
   # Build provider binary unless skipped
@@ -305,6 +304,7 @@ if [ "$integration_mode" = true ]; then
   if ! curl -k -s -f -o /dev/null https://127.0.0.1.nip.io/ping 2>/dev/null; then
     echo "Local Rancher is not running. Deploying via local_rancher.sh..."
     bash "$REPO_ROOT/test/integration/scripts/local_rancher.sh" deploy
+    deployed_rancher=true
   else
     echo "Local Rancher is already running at https://127.0.0.1.nip.io"
   fi

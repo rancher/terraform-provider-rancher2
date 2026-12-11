@@ -484,11 +484,6 @@ jobs:
       - integration-setup
     if: github.event_name != 'merge_group' && needs.integration-setup.outputs.has_tests == 'true'
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/rancher/ci-image/nix:20260603-18
-      options: --network host
-      volumes:
-        - /var/run/docker.sock:/var/run/docker.sock
     timeout-minutes: 30
     permissions:
       contents: read
@@ -528,46 +523,26 @@ jobs:
             }
             const { default: script } = await import(scriptPath);
             await script({ github, context, core, process });
-      - name: Ensure Docker socket permissions
-        id: docker-perms
+      - name: Install k3d
+        id: install-k3d
         run: |
-          chmod 666 /var/run/docker.sock 2>/dev/null || true
+          curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 bash
       - name: Build Provider Binary
         id: build-provider
         run: |
-          if [ -d .github-tools/.github/workflows/scripts ]; then
-            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
-          else
-            SCRIPT_DIR=".github/workflows/scripts"
-          fi
-          "$SCRIPT_DIR/nix-run.sh" make build
+          make build
       - name: Deploy Local Rancher
         id: deploy-rancher
         run: |
-          if [ -d .github-tools/.github/workflows/scripts ]; then
-            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
-          else
-            SCRIPT_DIR=".github/workflows/scripts"
-          fi
-          "$SCRIPT_DIR/nix-run.sh" bash test/integration/scripts/local_rancher.sh deploy
+          bash test/integration/scripts/local_rancher.sh deploy
       - name: Run Integration Test
         id: run-test
         env:
           TEST_TARGET: ${{ matrix.test.path }}
         run: |
-          if [ -d .github-tools/.github/workflows/scripts ]; then
-            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
-          else
-            SCRIPT_DIR=".github/workflows/scripts"
-          fi
-          "$SCRIPT_DIR/nix-run.sh" bash -c "cd test && go test -v -timeout=20m ./integration"
+          cd test && go test -v -timeout=20m ./integration
       - name: Cleanup Local Rancher
         id: cleanup-rancher
         if: always()
         run: |
-          if [ -d .github-tools/.github/workflows/scripts ]; then
-            SCRIPT_DIR=".github-tools/.github/workflows/scripts"
-          else
-            SCRIPT_DIR=".github/workflows/scripts"
-          fi
-          "$SCRIPT_DIR/nix-run.sh" bash test/integration/scripts/local_rancher.sh --clean cleanup
+          bash test/integration/scripts/local_rancher.sh --clean cleanup
