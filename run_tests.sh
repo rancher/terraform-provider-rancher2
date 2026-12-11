@@ -303,8 +303,8 @@ if [ "$integration_mode" = true ]; then
   echo "Checking local Rancher deployment..."
   if ! curl -k -s -f -o /dev/null https://127.0.0.1.nip.io/ping 2>/dev/null; then
     echo "Local Rancher is not running. Deploying via local_rancher.sh..."
-    bash "$REPO_ROOT/test/integration/scripts/local_rancher.sh" deploy
     deployed_rancher=true
+    bash "$REPO_ROOT/test/integration/scripts/local_rancher.sh" deploy
   else
     echo "Local Rancher is already running at https://127.0.0.1.nip.io"
   fi

@@ -99,14 +99,23 @@ cleanup() {
   k3d cluster delete "$CLUSTER_NAME" 2>/dev/null || true
 
   if [ "$CLEAN" = "true" ] || [ "$CI" = "true" ]; then
-    info "Pruning Docker containers and volumes for cluster: $CLUSTER_NAME..."
+    info "Stopping Docker containers for cluster: $CLUSTER_NAME..."
     DOCKERPS=$(docker ps -q --filter "name=k3d-${CLUSTER_NAME}" 2>/dev/null || true)
     if [ -n "$DOCKERPS" ]; then
-      info "Stopping Docker containers for cluster $CLUSTER_NAME..."
       echo "$DOCKERPS" | xargs -r docker container stop 2>/dev/null || true
     fi
-    docker system prune -af 2>/dev/null || true
-    docker volume prune -af 2>/dev/null || true
+
+    if [ "$CI" = "true" ]; then
+      info "Pruning Docker containers and volumes (CI runner)..."
+      docker system prune -af 2>/dev/null || true
+      docker volume prune -af 2>/dev/null || true
+    else
+      info "Removing Docker volumes for cluster $CLUSTER_NAME..."
+      DOCKERVOLS=$(docker volume ls -q --filter "name=k3d-${CLUSTER_NAME}" 2>/dev/null || true)
+      if [ -n "$DOCKERVOLS" ]; then
+        echo "$DOCKERVOLS" | xargs -r docker volume rm -f 2>/dev/null || true
+      fi
+    fi
   fi
 
   if [ "$CI" != "true" ] && command -v colima &>/dev/null; then
