@@ -138,7 +138,7 @@ func TestLocalRancherIntegration(t *testing.T) {
 	require.NoError(t, err, "Target directory does not exist: %s", exampleDir)
 	require.True(t, info.IsDir(), "Target path is not a directory: %s", exampleDir)
 
-	id := fmt.Sprintf("integration-%s", random.UniqueId())
+	id := fmt.Sprintf("integration-%s", random.UniqueID())
 	testDir := filepath.Join(repoRoot, "test", "data", id)
 	defer os.RemoveAll(testDir)
 
@@ -185,14 +185,14 @@ func TestLocalRancherIntegration(t *testing.T) {
 		NoColor:      true,
 	})
 
-	defer terraform.Destroy(t, terraformOptions)
+	defer terraform.DestroyContext(t, t.Context(), terraformOptions)
 
-	terraform.InitAndApply(t, terraformOptions)
+	terraform.InitAndApplyContext(t, t.Context(), terraformOptions)
 
 	// Validate expected outputs if present
 	if strings.Contains(exampleDir, "rancher2_cluster_v2") {
-		cpGracePeriod := terraform.Output(t, terraformOptions, "control_plane_drain_grace_period")
-		workerGracePeriod := terraform.Output(t, terraformOptions, "worker_drain_grace_period")
+		cpGracePeriod := terraform.OutputContext(t, t.Context(), terraformOptions, "control_plane_drain_grace_period")
+		workerGracePeriod := terraform.OutputContext(t, t.Context(), terraformOptions, "worker_drain_grace_period")
 		require.Equal(t, "-1", cpGracePeriod, "Expected control_plane_drain_grace_period to default to -1")
 		require.Equal(t, "-1", workerGracePeriod, "Expected worker_drain_grace_period to default to -1")
 	}
