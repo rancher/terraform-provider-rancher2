@@ -1210,8 +1210,8 @@ see more information on [Resource Management for Pods and Containers](https://ku
 
 ###### Arguments
 
-- `kind` - (Required, string) Machine config kind.
-- `name` - (Required, string) Machine config name.
+- `kind` - (Optional/Computed, string) Machine config kind. Set it from the machine config resource, `rancher2_machine_config_v2.foo.kind`; the value is known only after that resource is created. Rancher rejects a machine pool without one.
+- `name` - (Optional/Computed, string) Machine config name. Set it from the machine config resource, `rancher2_machine_config_v2.foo.name`; the value is generated from `generate_name` and known only after that resource is created. Rancher rejects a machine pool without one.
 - `api_version` - (Optional, string) Api version of the machine_config.
 
 ##### `rolling_update`
