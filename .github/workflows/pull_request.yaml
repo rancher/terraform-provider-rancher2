@@ -523,6 +523,13 @@ jobs:
             }
             const { default: script } = await import(scriptPath);
             await script({ github, context, core, process });
+      - name: Set up Go
+        id: setup-go
+        # https://github.com/actions/setup-go/releases
+        uses: actions/setup-go@414f14ad5c2e1714249a0a038f42a20a40f81a70 # v5.0.2
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Install k3d
         id: install-k3d
         run: |
