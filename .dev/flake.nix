@@ -147,6 +147,7 @@
           gotestfmt
           gotestsum
           jq
+          k3d
           kubectl
           kubernetes-helm
           less
