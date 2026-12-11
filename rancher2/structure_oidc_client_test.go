@@ -232,7 +232,8 @@ func TestExpandOIDCClient(t *testing.T) {
 				},
 			},
 			want: &client.OIDCClient{
-				TokenExpirationSeconds: 0,
+				TokenExpirationSeconds:        3600,
+				RefreshTokenExpirationSeconds: 86400,
 				RedirectURIs: []string{
 					"http://127.0.0.1:5556/auth/rancher/callback",
 					"http://127.0.0.1:33418/",
