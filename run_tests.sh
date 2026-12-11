@@ -301,12 +301,19 @@ if [ "$integration_mode" = true ]; then
 
   # Deploy local Rancher if not reachable
   echo "Checking local Rancher deployment..."
-  if ! curl -k -s -f -o /dev/null https://127.0.0.1.nip.io/ping 2>/dev/null; then
-    echo "Local Rancher is not running. Deploying via local_rancher.sh..."
+  probe_port="${HTTPS_PORT:-443}"
+  if [ "$probe_port" = "443" ]; then
+    probe_url="https://127.0.0.1.nip.io"
+  else
+    probe_url="https://127.0.0.1.nip.io:${probe_port}"
+  fi
+
+  if ! curl -k -s -f -o /dev/null "${probe_url}/ping" 2>/dev/null; then
+    echo "Local Rancher is not running at ${probe_url}. Deploying via local_rancher.sh..."
     deployed_rancher=true
     bash "$REPO_ROOT/test/integration/scripts/local_rancher.sh" deploy
   else
-    echo "Local Rancher is already running at https://127.0.0.1.nip.io"
+    echo "Local Rancher is already running at ${probe_url}"
   fi
 
   # Determine test targets
