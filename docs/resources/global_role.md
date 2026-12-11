@@ -41,7 +41,7 @@ The following arguments are supported:
 - `name` - (Required) Global role name (string)
 - `description` - (Optional/Computed) Global role description (string)
 - `new_user_default` - (Optional) Whether or not this role should be added to new users. Default `false` (bool)
-- `rules` - (Optional/Computed) Global role policy rules (list)
+- `rules` - (Optional) Global role policy rules (list). Removing every `rules` block clears the rules
 - `annotations` - (Optional/Computed) Annotations for global role object (map)
 - `labels` - (Optional/Computed) Labels for global role object (map)
 - `inherited_cluster_roles` - (Optional) Names of role templates whose permissions are granted by this global role in every cluster besides the local cluster (list)

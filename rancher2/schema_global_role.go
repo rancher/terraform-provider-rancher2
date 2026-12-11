@@ -34,7 +34,6 @@ func globalRoleFields() map[string]*schema.Schema {
 		"rules": {
 			Type:        schema.TypeList,
 			Optional:    true,
-			Computed:    true,
 			Description: "Global role policy rules",
 			Elem: &schema.Resource{
 				Schema: policyRuleFields(),
