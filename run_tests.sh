@@ -9,7 +9,16 @@ cleanup_id=""
 wait_time=""
 slow_mode=false
 dirty_mode=false
+integration_mode=false
+integration_target=""
+integration_failed=false
+deployed_rancher=false
+skip_build="${SKIP_BUILD:-false}"
+case "$skip_build" in [Tt][Rr][Uu][Ee] | 1 | [Yy][Ee][Ss]) skip_build=true ;; *) skip_build=false ;; esac
 max_attempts="${MAX_ATTEMPTS:-3}"
+
+# Locate repository root
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
 # Track whether cleanup has run
 cleanup_has_run=false
@@ -21,6 +30,22 @@ run_cleanup() {
     return 0
   fi
   cleanup_has_run=true
+
+  # Handle integration mode cleanup
+  if [ "$integration_mode" = true ] && [ "$deployed_rancher" = true ]; then
+    if [ "$dirty_mode" = true ]; then
+      echo "Dirty mode enabled: skipping local Rancher cleanup."
+      return 0
+    fi
+    echo ""
+    echo "=== Integration Cleanup ==="
+    if [ -n "$wait_time" ] && [ "$integration_failed" = true ]; then
+      echo "Integration tests failed. Waiting $wait_time seconds before cleanup for investigation..."
+      sleep "$wait_time"
+    fi
+    bash "$REPO_ROOT/test/integration/scripts/local_rancher.sh" cleanup
+    return 0
+  fi
 
   # Skip if dirty mode or no identifier
   if [ "$dirty_mode" = true ] || [ -z "$IDENTIFIER" ]; then
@@ -35,9 +60,6 @@ run_cleanup() {
     echo "Tests failed. Waiting $WAIT seconds before cleanup for investigation..."
     sleep "$WAIT"
   fi
-
-  # Locate repository root
-  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
   # Check if cleanup script exists
   if [ -f "$REPO_ROOT/cleanup.sh" ]; then
@@ -60,18 +82,73 @@ run_cleanup() {
 trap run_cleanup EXIT INT TERM
 
 # Parse command line options
-while getopts ":rsdt:p:f:g:c:w:a:" opt; do
+while getopts ":rsdbt:p:f:g:c:w:a:i:" opt; do
   case $opt in
     r) rerun_failed=true ;;
-    t) specific_test="$OPTARG" ;;
-    p) specific_package="$OPTARG" ;;
-    f) specific_fixture="$OPTARG" ;;
-    g) fixture_group="$OPTARG" ;;
-    c) cleanup_id="$OPTARG" ;;
-    w) wait_time="$OPTARG" ;;
-    a) max_attempts="$OPTARG" ;;
+    b) skip_build=true ;;
+    i)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -i requires a target name (eg. 'all' or 'rancher2_cluster_v2')" >&2
+        exit 1
+      fi
+      integration_mode=true
+      integration_target="$OPTARG"
+      ;;
+    t)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -t requires a valid test name, got: '$OPTARG'" >&2
+        exit 1
+      fi
+      specific_test="$OPTARG"
+      ;;
+    p)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -p requires a valid package name, got: '$OPTARG'" >&2
+        exit 1
+      fi
+      specific_package="$OPTARG"
+      ;;
+    f)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -f requires a valid fixture name, got: '$OPTARG'" >&2
+        exit 1
+      fi
+      specific_fixture="$OPTARG"
+      ;;
+    g)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -g requires a valid group name, got: '$OPTARG'" >&2
+        exit 1
+      fi
+      fixture_group="$OPTARG"
+      ;;
+    c)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -c requires a valid cleanup identifier, got: '$OPTARG'" >&2
+        exit 1
+      fi
+      cleanup_id="$OPTARG"
+      ;;
+    w)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -w requires a valid wait time in seconds, got: '$OPTARG'" >&2
+        exit 1
+      fi
+      wait_time="$OPTARG"
+      ;;
+    a)
+      if [ -z "$OPTARG" ] || [[ "$OPTARG" =~ ^- ]]; then
+        echo "Error: Option -a requires a valid attempt count, got: '$OPTARG'" >&2
+        exit 1
+      fi
+      max_attempts="$OPTARG"
+      ;;
     d) dirty_mode=true ;;
     s) slow_mode=true ;;
+    :)
+      echo "Error: Option -$OPTARG requires a non-empty argument." >&2
+      exit 1
+      ;;
     \?) cat <<EOT >&2 && exit 1 ;;
 Invalid option: -$OPTARG
 
@@ -81,6 +158,8 @@ Options:
   -r              Re-run failed tests, requires dirty mode.
   -s              Run tests in slow mode (sequential, one at a time)
   -d              Skip cleanup (dirty mode)
+  -b              Skip building provider binary (skip 'make build')
+  -i TARGET       Run local integration tests against local Rancher (eg. rancher2_cluster_v2 or 'all')
   -t TEST         Run specific test (eg. TestMatrix)
   -p PACKAGE      Run specific test package (eg. one)
   -f FIXTURE      Run specific fixture combination (eg. "sle-micro-61-canal-stable-one-rpm-ipv4")
@@ -90,7 +169,8 @@ Options:
   -a ATTEMPTS     Maximum test execution attempts (defaults to 3, or MAX_ATTEMPTS)
 
 Notes:
-  - Only one of -c, -t, -p, -f, or -g can be used at a time
+  - Only one of -c, -t, -p, -f, -g, or -i can be used at a time
+  - The -b option corresponds to setting the SKIP_BUILD=true environment variable
   - The -f option sets the COMBO environment variable for fixture selection
   - The -g option sets the GROUP environment variable for fixture group selection
   - The -w option sets the WAIT environment variable for error investigation
@@ -115,9 +195,10 @@ exclusive_count=0
 [ -n "$specific_package" ] && ((exclusive_count++))
 [ -n "$specific_fixture" ] && ((exclusive_count++))
 [ -n "$fixture_group" ] && ((exclusive_count++))
+[ "$integration_mode" = true ] && ((exclusive_count++))
 
 if [ $exclusive_count -gt 1 ]; then
-  echo "Error: Only one of -c, -t, -p, -f, or -g can be used at a time." >&2
+  echo "Error: Only one of -c, -t, -p, -f, -g, or -i can be used at a time." >&2
   exit 1
 fi
 
@@ -142,6 +223,14 @@ if [ "$dirty_mode" = true ]; then
   echo "Cleanup: Disabled (dirty mode)"
 else
   echo "Cleanup: Enabled"
+fi
+
+if [ "$skip_build" = true ]; then
+  echo "Build: Disabled (skipping 'make build')"
+fi
+
+if [ "$integration_mode" = true ]; then
+  echo "Integration target: $integration_target"
 fi
 
 if [ -n "$specific_test" ]; then
@@ -200,8 +289,75 @@ if [ -n "$WAIT" ]; then
   echo "WAIT environment variable set to: $WAIT seconds"
 fi
 
-# Locate repository root
-REPO_ROOT="$(git rev-parse --show-toplevel)"
+# Run integration tests if integration mode is enabled
+if [ "$integration_mode" = true ]; then
+  echo "=== Running Local Integration Tests ==="
+
+  # Build provider binary unless skipped
+  if [ "$skip_build" = false ]; then
+    echo "Building provider binary..."
+    make -C "$REPO_ROOT" build
+  fi
+
+  # Deploy local Rancher if not reachable
+  echo "Checking local Rancher deployment..."
+  probe_port="${HTTPS_PORT:-443}"
+  if [ "$probe_port" = "443" ]; then
+    probe_url="https://127.0.0.1.nip.io"
+  else
+    probe_url="https://127.0.0.1.nip.io:${probe_port}"
+  fi
+
+  if ! curl -k -s -f -o /dev/null "${probe_url}/ping" 2>/dev/null; then
+    echo "Local Rancher is not running at ${probe_url}. Deploying via local_rancher.sh..."
+    deployed_rancher=true
+    bash "$REPO_ROOT/test/integration/scripts/local_rancher.sh" deploy
+  else
+    echo "Local Rancher is already running at ${probe_url}"
+  fi
+
+  # Determine test targets
+  targets=()
+  if [ "$integration_target" = "all" ]; then
+    echo "Discovering integration test targets..."
+    while IFS= read -r target; do
+      [ -n "$target" ] && targets+=("$target")
+    done < <(node "$REPO_ROOT/test/integration/scripts/discover_tests.js" --names-only)
+  else
+    targets=("$integration_target")
+  fi
+
+  if [ ${#targets[@]} -eq 0 ]; then
+    echo "No integration test targets found."
+    exit 0
+  fi
+
+  echo "Integration targets to test: ${targets[*]}"
+
+  for target in "${targets[@]}"; do
+    echo ""
+    echo "--- Running Integration Test: $target ---"
+    if ! (cd "$REPO_ROOT/test" && TEST_TARGET="$target" go test -v -timeout=20m ./integration); then
+      echo "ERROR: Integration test failed for $target" >&2
+      integration_failed=true
+      if [ "$slow_mode" = false ]; then
+        break
+      fi
+    else
+      echo "✓ Integration test passed for $target"
+    fi
+  done
+
+  if [ "$integration_failed" = true ]; then
+    echo ""
+    echo "Integration tests failed." >&2
+    exit 1
+  fi
+
+  echo ""
+  echo "✓ All integration tests passed successfully!"
+  exit 0
+fi
 
 # Find the tests directory
 find_test_dir() {
@@ -394,12 +550,23 @@ else
   cd "$current_dir" || exit 1
 
   echo "Checking terraform configs..."
-  if ! tflint --recursive; then
+  if ! (cd "$REPO_ROOT" && tflint --recursive); then
     echo "ERROR: tflint failed"
     exit 1
   fi
   echo "Terraform configs valid"
-  make build
+  if [ "$skip_build" = true ]; then
+    echo "Skipping 'make build' (-b option enabled)..."
+    if [ ! -x "$REPO_ROOT/bin/terraform-provider-rancher2" ]; then
+      echo "ERROR: Option -b enabled but $REPO_ROOT/bin/terraform-provider-rancher2 is missing or not executable." >&2
+      exit 1
+    fi
+  else
+    if ! make -C "$REPO_ROOT" build; then
+      echo "ERROR: make build failed"
+      exit 1
+    fi
+  fi
   echo "============================"
   echo ""
 
