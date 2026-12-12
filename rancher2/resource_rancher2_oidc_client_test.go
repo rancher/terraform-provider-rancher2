@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/terraform"
 	"github.com/rancher/norman/clientbase"
 	"github.com/rancher/norman/types"
 	managementClient "github.com/rancher/rancher/pkg/client/generated/management/v3"
@@ -153,6 +154,30 @@ func TestResourceRancher2OIDCClientCreate(t *testing.T) {
 		assert.Equal(t, "Test OIDC Client", d.Get("description"))
 		assert.Equal(t, 3600, d.Get("token_expiration_seconds"))
 		assert.Equal(t, 7200, d.Get("refresh_token_expiration_seconds"))
+	})
+
+	t.Run("sends default expiration seconds when not set", func(t *testing.T) {
+		created := &managementClient.OIDCClient{
+			Resource: types.Resource{ID: "oidc-client-new"},
+			Status: managementClient.OIDCClientStatus{
+				ClientID: "my-client-id",
+				ClientSecrets: map[string]managementClient.OIDCClientSecretStatus{
+					"client-secret-1": {LastFiveCharacters: "ecret"},
+				},
+			},
+		}
+		ops := &fakeOIDCClientOperations{createResult: created, oidcClient: created}
+
+		d := schema.TestResourceDataRaw(t, oidcClientFields(), map[string]any{
+			"redirect_uris": []any{"http://127.0.0.1:5556/auth/rancher/callback"},
+		})
+
+		err := resourceRancher2OIDCClientCreate(d, newGetter(ops))
+
+		require.NoError(t, err)
+		require.NotNil(t, ops.createCalledWith)
+		assert.Equal(t, int64(3600), ops.createCalledWith.TokenExpirationSeconds)
+		assert.Equal(t, int64(86400), ops.createCalledWith.RefreshTokenExpirationSeconds)
 	})
 
 	t.Run("returns error when Create API call fails", func(t *testing.T) {
@@ -418,6 +443,108 @@ func TestResourceRancher2OIDCClientUpdate(t *testing.T) {
 		assert.Equal(t, wantPayload, ops.updateCalledWith)
 	})
 
+	// withServerDefaults builds ResourceData whose prior state holds expiration
+	// values of 1800 / 86400, with config applied on top.
+	withServerDefaults := func(t *testing.T, config map[string]any) *schema.ResourceData {
+		t.Helper()
+		r := resourceRancher2OIDCClient()
+		state := &terraform.InstanceState{
+			ID: "oidc-client-1",
+			Attributes: map[string]string{
+				"id":                               "oidc-client-1",
+				"description":                      "Old description",
+				"redirect_uris.#":                  "1",
+				"redirect_uris.0":                  "http://127.0.0.1:5556/auth/rancher/callback",
+				"token_expiration_seconds":         "1800",
+				"refresh_token_expiration_seconds": "86400",
+			},
+		}
+		diff, err := r.Diff(state, terraform.NewResourceConfigRaw(config), nil)
+		require.NoError(t, err)
+		d, err := schema.InternalMap(r.Schema).Data(state, diff)
+		require.NoError(t, err)
+		return d
+	}
+
+	updateOps := func() *fakeOIDCClientOperations {
+		existing := &managementClient.OIDCClient{
+			Resource: types.Resource{ID: "oidc-client-1"},
+			Status: managementClient.OIDCClientStatus{
+				ClientID: "oidc-client-1",
+				ClientSecrets: map[string]managementClient.OIDCClientSecretStatus{
+					"client-secret-1": {LastFiveCharacters: "ecret"},
+				},
+			},
+		}
+		return &fakeOIDCClientOperations{oidcClient: existing, updateResult: existing}
+	}
+
+	t.Run("sends default seconds when not configured", func(t *testing.T) {
+		ops := updateOps()
+		d := schema.TestResourceDataRaw(t, oidcClientFields(), map[string]any{
+			"description":   "Updated description",
+			"redirect_uris": []any{"http://127.0.0.1:5556/auth/rancher/callback"},
+		})
+		d.SetId("oidc-client-1")
+
+		err := resourceRancher2OIDCClientUpdate(d, newGetter(ops))
+
+		require.NoError(t, err)
+		payload := ops.updateCalledWith.(map[string]any)
+		assert.Equal(t, 3600, payload["tokenExpirationSeconds"])
+		assert.Equal(t, 86400, payload["refreshTokenExpirationSeconds"])
+	})
+
+	t.Run("sends configured seconds when only other attributes change", func(t *testing.T) {
+		ops := updateOps()
+		d := withServerDefaults(t, map[string]any{
+			"description":                      "New description",
+			"redirect_uris":                    []any{"http://127.0.0.1:5556/auth/rancher/callback"},
+			"token_expiration_seconds":         1800,
+			"refresh_token_expiration_seconds": 86400,
+		})
+
+		err := resourceRancher2OIDCClientUpdate(d, newGetter(ops))
+
+		require.NoError(t, err)
+		payload := ops.updateCalledWith.(map[string]any)
+		assert.Equal(t, 1800, payload["tokenExpirationSeconds"])
+		assert.Equal(t, 86400, payload["refreshTokenExpirationSeconds"])
+	})
+
+	t.Run("sends changed seconds", func(t *testing.T) {
+		ops := updateOps()
+		d := withServerDefaults(t, map[string]any{
+			"description":                      "Old description",
+			"redirect_uris":                    []any{"http://127.0.0.1:5556/auth/rancher/callback"},
+			"token_expiration_seconds":         7200,
+			"refresh_token_expiration_seconds": 172800,
+		})
+
+		err := resourceRancher2OIDCClientUpdate(d, newGetter(ops))
+
+		require.NoError(t, err)
+		payload := ops.updateCalledWith.(map[string]any)
+		assert.Equal(t, 7200, payload["tokenExpirationSeconds"])
+		assert.Equal(t, 172800, payload["refreshTokenExpirationSeconds"])
+	})
+
+	t.Run("reverts to default seconds when values are removed from config", func(t *testing.T) {
+		ops := updateOps()
+		// Prior state holds 1800 / 86400; the config no longer sets them.
+		d := withServerDefaults(t, map[string]any{
+			"description":   "Old description",
+			"redirect_uris": []any{"http://127.0.0.1:5556/auth/rancher/callback"},
+		})
+
+		err := resourceRancher2OIDCClientUpdate(d, newGetter(ops))
+
+		require.NoError(t, err)
+		payload := ops.updateCalledWith.(map[string]any)
+		assert.Equal(t, 3600, payload["tokenExpirationSeconds"])
+		assert.Equal(t, 86400, payload["refreshTokenExpirationSeconds"])
+	})
+
 	t.Run("updates resource and refreshes state on success", func(t *testing.T) {
 		existing := &managementClient.OIDCClient{
 			Resource: types.Resource{
@@ -665,8 +792,9 @@ type fakeOIDCClientOperations struct {
 	byIDQueue byIDQueue
 
 	// Create response
-	createResult *managementClient.OIDCClient
-	createErr    error
+	createResult     *managementClient.OIDCClient
+	createCalledWith *managementClient.OIDCClient
+	createErr        error
 
 	// Update response
 	updateResult *managementClient.OIDCClient
@@ -687,7 +815,8 @@ func (f *fakeOIDCClientOperations) ListAll(_ *types.ListOpts) (*managementClient
 	return nil, nil
 }
 
-func (f *fakeOIDCClientOperations) Create(_ *managementClient.OIDCClient) (*managementClient.OIDCClient, error) {
+func (f *fakeOIDCClientOperations) Create(obj *managementClient.OIDCClient) (*managementClient.OIDCClient, error) {
+	f.createCalledWith = obj
 	return f.createResult, f.createErr
 }
 
@@ -734,5 +863,35 @@ func (f *fakeManagementClientGetter) SecretByName(clusterName, namespace, secret
 	return nil, &clientbase.APIError{
 		StatusCode: http.StatusNotFound,
 		Msg:        "secret not found",
+	}
+}
+
+func TestOIDCClientExpirationSecondsValidation(t *testing.T) {
+	for _, field := range []string{"token_expiration_seconds", "refresh_token_expiration_seconds"} {
+		for name, tt := range map[string]struct {
+			value   int
+			wantErr bool
+		}{
+			"zero is rejected":     {value: 0, wantErr: true},
+			"negative is rejected": {value: -1, wantErr: true},
+			"one is accepted":      {value: 1},
+			"large is accepted":    {value: 86400},
+		} {
+			t.Run(field+" "+name, func(t *testing.T) {
+				cfg := terraform.NewResourceConfigRaw(map[string]any{
+					"redirect_uris": []any{"http://127.0.0.1:5556/auth/rancher/callback"},
+					field:           tt.value,
+				})
+
+				_, errs := schema.InternalMap(oidcClientFields()).Validate(cfg)
+
+				if tt.wantErr {
+					require.NotEmpty(t, errs)
+					assert.Contains(t, errs[0].Error(), field)
+				} else {
+					assert.Empty(t, errs)
+				}
+			})
+		}
 	}
 }
