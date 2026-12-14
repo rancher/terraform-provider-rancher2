@@ -72,11 +72,7 @@ func resourceRancher2AuthConfigOpenLdapApply(d *schema.ResourceData, meta interf
 			Links:   auth.Links,
 			Actions: auth.Actions,
 		}
-		testInput := &managementClient.OpenLdapTestAndApplyInput{
-			LdapConfig: authOpenLdap,
-			Password:   d.Get("test_password").(string),
-			Username:   d.Get("test_username").(string),
-		}
+		testInput := newOpenLdapTestAndApplyInput(d.Id(), authOpenLdap, d.Get("test_username").(string), d.Get("test_password").(string))
 		err = client.APIBaseClient.Action(managementClient.OpenLdapConfigType, "testAndApply", authResource, testInput, nil)
 		if err != nil {
 			return err
@@ -171,4 +167,16 @@ func resourceRancher2AuthConfigOpenLdapDelete(d *schema.ResourceData, meta inter
 
 	d.SetId("")
 	return nil
+}
+
+// newOpenLdapTestAndApplyInput builds the testAndApply payload. ConfigName must be
+// set so Rancher applies the settings to the named AuthConfig instead of the
+// default one.
+func newOpenLdapTestAndApplyInput(configName string, config *managementClient.LdapConfig, username, password string) *managementClient.OpenLdapTestAndApplyInput {
+	return &managementClient.OpenLdapTestAndApplyInput{
+		ConfigName: configName,
+		LdapConfig: config,
+		Username:   username,
+		Password:   password,
+	}
 }
