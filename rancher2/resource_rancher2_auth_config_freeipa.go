@@ -72,11 +72,7 @@ func resourceRancher2AuthConfigFreeIpaApply(d *schema.ResourceData, meta interfa
 			Links:   auth.Links,
 			Actions: auth.Actions,
 		}
-		testInput := &managementClient.FreeIpaTestAndApplyInput{
-			LdapConfig: authFreeIpa,
-			Password:   d.Get("test_password").(string),
-			Username:   d.Get("test_username").(string),
-		}
+		testInput := newFreeIpaTestAndApplyInput(d.Id(), authFreeIpa, d.Get("test_username").(string), d.Get("test_password").(string))
 		err = client.APIBaseClient.Action(managementClient.FreeIpaConfigType, "testAndApply", authResource, testInput, nil)
 		if err != nil {
 			return err
@@ -171,4 +167,16 @@ func resourceRancher2AuthConfigFreeIpaDelete(d *schema.ResourceData, meta interf
 
 	d.SetId("")
 	return nil
+}
+
+// newFreeIpaTestAndApplyInput builds the testAndApply payload. ConfigName must be
+// set so Rancher applies the settings to the named AuthConfig instead of the
+// default one.
+func newFreeIpaTestAndApplyInput(configName string, config *managementClient.LdapConfig, username, password string) *managementClient.FreeIpaTestAndApplyInput {
+	return &managementClient.FreeIpaTestAndApplyInput{
+		ConfigName: configName,
+		LdapConfig: config,
+		Username:   username,
+		Password:   password,
+	}
 }
