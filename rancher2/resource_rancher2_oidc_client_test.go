@@ -764,6 +764,83 @@ func TestValidateRedirectURI(t *testing.T) {
 	}
 }
 
+func TestOIDCClientRedirectURIsNotValidatedAtConfigValidation(t *testing.T) {
+	// Config validation also runs on destroy, so it must not reject legacy
+	// redirect URIs that the server accepted.
+	cfg := terraform.NewResourceConfigRaw(map[string]any{
+		"redirect_uris": []any{"not-a-url"},
+	})
+
+	_, errs := resourceRancher2OIDCClient().Validate(cfg)
+
+	assert.Empty(t, errs)
+}
+
+func TestOIDCClientRedirectURIsValidatedAtPlan(t *testing.T) {
+	r := resourceRancher2OIDCClient()
+
+	t.Run("rejects invalid URI", func(t *testing.T) {
+		cfg := terraform.NewResourceConfigRaw(map[string]any{
+			"redirect_uris": []any{"https://example.com/cb", "not-a-url"},
+		})
+
+		_, err := r.Diff(nil, cfg, nil)
+
+		require.ErrorContains(t, err, `"redirect_uris.1" must be a valid absolute URL`)
+	})
+
+	t.Run("accepts unchanged legacy URI already in state", func(t *testing.T) {
+		// terraform destroy runs a refresh plan with the full config first.
+		state := &terraform.InstanceState{
+			ID: "oc-legacy",
+			Attributes: map[string]string{
+				"id":                               "oc-legacy",
+				"redirect_uris.#":                  "1",
+				"redirect_uris.0":                  "not-a-url",
+				"token_expiration_seconds":         "600",
+				"refresh_token_expiration_seconds": "7200",
+			},
+		}
+		cfg := terraform.NewResourceConfigRaw(map[string]any{
+			"redirect_uris":                    []any{"not-a-url"},
+			"token_expiration_seconds":         600,
+			"refresh_token_expiration_seconds": 7200,
+		})
+
+		_, err := r.Diff(state, cfg, nil)
+
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects invalid URI changed from state", func(t *testing.T) {
+		state := &terraform.InstanceState{
+			ID: "oc-legacy",
+			Attributes: map[string]string{
+				"id":              "oc-legacy",
+				"redirect_uris.#": "1",
+				"redirect_uris.0": "https://example.com/cb",
+			},
+		}
+		cfg := terraform.NewResourceConfigRaw(map[string]any{
+			"redirect_uris": []any{"not-a-url"},
+		})
+
+		_, err := r.Diff(state, cfg, nil)
+
+		require.ErrorContains(t, err, `"redirect_uris.0" must be a valid absolute URL`)
+	})
+
+	t.Run("accepts valid URI", func(t *testing.T) {
+		cfg := terraform.NewResourceConfigRaw(map[string]any{
+			"redirect_uris": []any{"https://example.com/cb"},
+		})
+
+		_, err := r.Diff(nil, cfg, nil)
+
+		require.NoError(t, err)
+	})
+}
+
 // byIDResponse holds a single canned response for a ByID call.
 type byIDResponse struct {
 	client *managementClient.OIDCClient
