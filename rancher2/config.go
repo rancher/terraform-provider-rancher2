@@ -939,10 +939,13 @@ func (c *Config) UpdateAuthConfig(url string, createObj interface{}, respObject 
 }
 
 // CreateOrUpdateAuthConfig creates the AuthConfig called name from obj if it
-// doesn't exist, otherwise it updates the existing AuthConfig.
+// doesn't exist, then updates it from obj, which enables it if obj is enabled.
+//
+// Creating goes through the generic authConfig type, which only stores the
+// fields common to all providers, so the update is needed after a create to
+// store the provider-specific fields.
 func (c *Config) CreateOrUpdateAuthConfig(name string, obj interface{}, respObject interface{}, keepEmpty ...string) error {
-	created, err := c.CreateAuthConfigIfMissing(name, obj, respObject)
-	if err != nil || created {
+	if _, err := c.CreateAuthConfigIfMissing(name, obj, respObject); err != nil {
 		return err
 	}
 
@@ -1079,7 +1082,7 @@ const (
 // AuthConfig.
 //
 // AuthConfigs created by the provider are annotated so that Rancher does not
-// clean them up.
+// clean them up, and are always created disabled.
 func authConfigCreateBody(obj interface{}) (map[string]interface{}, error) {
 	b, err := json.Marshal(obj)
 	if err != nil {
@@ -1097,6 +1100,9 @@ func authConfigCreateBody(obj interface{}) (map[string]interface{}, error) {
 	}
 	annotations[authProviderCleanupAnnotation] = authProviderCleanupLocked
 	body["annotations"] = annotations
+	// Always create disabled: if the update that follows a create fails, Rancher
+	// is left with a disabled AuthConfig instead of an enabled, empty one.
+	body["enabled"] = false
 
 	return body, nil
 }
