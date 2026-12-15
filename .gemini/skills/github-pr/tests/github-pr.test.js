@@ -1,20 +1,48 @@
 import assert from "node:assert";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
+  assertPrUrlRepo,
   getCurrentBranch,
   getCurrentPRNumber,
   getRepoDetails,
+  isOptionLike,
+  isPrUrl,
+  parsePrTarget,
+  parsePrUrl,
   sys,
 } from "../scripts/auth.js";
+import { createPR, parseCreateArgs } from "../scripts/create_pr.js";
 import { findPR } from "../scripts/find_pr.js";
-import { readComments } from "../scripts/read_comments.js";
+import {
+  hideResolvedCopilotReviews,
+  isCopilotReview,
+  minimizeComment,
+  parseHideArgs,
+} from "../scripts/hide_copilot_review.js";
+import { isGraphqlAuthError, readComments } from "../scripts/read_comments.js";
+import {
+  chunkCycles,
+  closeThread,
+  filterActionable,
+  isWindowsComment,
+  normalizeThreads,
+  parseRemediateArgs,
+} from "../scripts/remediate_pr.js";
 import { parseReplyArgs, replyComment } from "../scripts/reply-comment.js";
 import { parseResolveArgs, resolveThread } from "../scripts/resolve_comment.js";
 import {
   parseRespondArgs,
   respondComment,
 } from "../scripts/respond_comment.js";
-import { parseUpdateArgs, updatePR } from "../scripts/update_pr.js";
+import {
+  parseUpdateArgs,
+  printHelp as printUpdateHelp,
+  runCli as runUpdateCli,
+  updatePR,
+} from "../scripts/update_pr.js";
 
 test("github-pr skill - getRepoDetails unit tests", async (t) => {
   await t.test(
@@ -612,6 +640,102 @@ test("github-pr skill - updatePR unit tests", async (t) => {
       assert.strictEqual(captured.pull_number, 99);
     },
   );
+
+  await t.test(
+    "runCli reads body from --body-file and updates PR successfully",
+    async () => {
+      let captured = null;
+      const mockUpdatePR = async (params) => {
+        captured = params;
+        return {
+          number: params.prNumber,
+          title: params.title,
+          body: params.body,
+          state: "open",
+        };
+      };
+
+      const tmpDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), "pr-body-file-test-"),
+      );
+      const bodyFilePath = path.join(tmpDir, "body.md");
+      await fs.writeFile(
+        bodyFilePath,
+        "Detailed body from file content\n",
+        "utf8",
+      );
+
+      try {
+        const res = await runUpdateCli(
+          ["99", "-t", "Updated Title", "--body-file", bodyFilePath],
+          {
+            getRepoDetails: async () => ({
+              owner: "testowner",
+              repo: "testrepo",
+            }),
+            getOctokit: async () => ({}),
+            findPR: async () => ({ number: 99 }),
+            updatePR: mockUpdatePR,
+            log: () => {},
+            error: () => {},
+          },
+        );
+
+        assert.strictEqual(res.exitCode, 0);
+        assert.strictEqual(captured.title, "Updated Title");
+        assert.strictEqual(captured.body, "Detailed body from file content\n");
+        assert.strictEqual(captured.prNumber, 99);
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "runCli reports error and returns exitCode 1 when --body-file cannot be read",
+    async () => {
+      const errorLogs = [];
+      const res = await runUpdateCli(
+        ["99", "-t", "Title", "--body-file", "/nonexistent/path/missing.md"],
+        {
+          getRepoDetails: async () => ({
+            owner: "testowner",
+            repo: "testrepo",
+          }),
+          getOctokit: async () => ({}),
+          findPR: async () => ({ number: 99 }),
+          updatePR: async () => ({}),
+          log: () => {},
+          error: (msg) => errorLogs.push(msg),
+        },
+      );
+
+      assert.strictEqual(res.exitCode, 1);
+      assert.ok(
+        errorLogs.some((l) =>
+          l.includes("Error reading body file '/nonexistent/path/missing.md'"),
+        ),
+      );
+    },
+  );
+
+  await t.test(
+    "runCli rejects missing flag value and returns exitCode 1",
+    async () => {
+      const errorLogs = [];
+      const res = await runUpdateCli(["99", "-t", "Title", "--body-file"], {
+        log: () => {},
+        error: (msg) => errorLogs.push(msg),
+      });
+
+      assert.strictEqual(res.exitCode, 1);
+      assert.ok(
+        errorLogs.some((l) =>
+          l.includes("Option '--body-file' requires a value."),
+        ),
+      );
+    },
+  );
 });
 
 test("github-pr skill - resolveThread unit tests", async (t) => {
@@ -816,6 +940,27 @@ test("github-pr skill - resolveThread unit tests", async (t) => {
 });
 
 test("github-pr skill - findPR unit tests", async (t) => {
+  await t.test("rejects PR number zero without calling the API", async () => {
+    let called = false;
+    const mockOctokit = {
+      rest: {
+        pulls: {
+          get: async () => {
+            called = true;
+            return { data: {} };
+          },
+        },
+      },
+    };
+    for (const target of ["0", "#0", "00"]) {
+      await assert.rejects(
+        findPR({ octokit: mockOctokit, owner: "o", repo: "r", target }),
+        /must be a positive integer/,
+      );
+    }
+    assert.strictEqual(called, false);
+  });
+
   await t.test(
     'resolves current branch PR when target is "current" or "HEAD"',
     async () => {
@@ -1543,13 +1688,89 @@ test("github-pr skill - parseReplyArgs unit tests", async (t) => {
     });
   });
 
-  await t.test("parses [comment_id, ...words, pr_number]", () => {
-    const parsed = parseReplyArgs(["123", "Looks", "great", "42"]);
+  await t.test("parses [comment_id, ...words, #pr_number]", () => {
+    const parsed = parseReplyArgs(["123", "Looks", "great", "#42"]);
     assert.deepStrictEqual(parsed, {
       prNumber: 42,
       commentId: 123,
       body: "Looks great",
     });
+  });
+
+  await t.test(
+    "reads two leading numbers as '<pr> <comment_id>', so a trailing '#N' stays in the body",
+    () => {
+      // A body ending in an issue reference is common; reading '#470' as the PR would misroute the reply
+      assert.deepStrictEqual(
+        parseReplyArgs(["469", "3012345678", "Fixed", "in", "#470"]),
+        {
+          prNumber: 469,
+          commentId: 3012345678,
+          body: "Fixed in #470",
+        },
+      );
+      assert.deepStrictEqual(parseReplyArgs(["100", "200", "#5"]), {
+        prNumber: 100,
+        commentId: 200,
+        body: "#5",
+      });
+      // '-p' removes the ambiguity
+      assert.deepStrictEqual(parseReplyArgs(["100", "-m", "200", "-p", "5"]), {
+        prNumber: 5,
+        commentId: 100,
+        body: "200",
+      });
+    },
+  );
+
+  await t.test(
+    "keeps a trailing bare number in the body instead of treating it as the PR",
+    () => {
+      const parsed = parseReplyArgs(["3012345678", "Fixed", "in", "PR", "42"]);
+      assert.deepStrictEqual(parsed, {
+        prNumber: undefined,
+        commentId: 3012345678,
+        body: "Fixed in PR 42",
+      });
+    },
+  );
+
+  await t.test(
+    "rejects unknown options instead of posting them as the body",
+    () => {
+      assert.deepStrictEqual(parseReplyArgs(["123", "--dry-run", "text"]), {
+        error:
+          "Unknown option: --dry-run. Use -m for a body that starts with '-'.",
+      });
+    },
+  );
+
+  await t.test("rejects -m and -p without a value", () => {
+    assert.deepStrictEqual(parseReplyArgs(["123", "-m"]), {
+      error: "Option '-m' requires a value.",
+    });
+    // '#0' must not become a falsy PR that falls back to comment-owner or current-PR lookup
+    const zero = { error: "The PR number must be a positive integer." };
+    assert.deepStrictEqual(parseReplyArgs(["123", "body", "#0"]), zero);
+    assert.deepStrictEqual(parseReplyArgs(["123", "body", "-p", "0"]), zero);
+    assert.deepStrictEqual(parseReplyArgs(["#0", "123", "body"]), zero);
+    assert.deepStrictEqual(parseReplyArgs(["123", "body", "-p"]), {
+      error: "Option '-p' requires a value.",
+    });
+    assert.deepStrictEqual(parseReplyArgs(["123", "-p", "--body", "x"]), {
+      error: "Option '-p' requires a value.",
+    });
+  });
+
+  await t.test("allows an option-like body after -m", () => {
+    assert.deepStrictEqual(
+      parseReplyArgs(["123", "-m", "--force", "is", "now", "rejected"]),
+      {
+        prNumber: undefined,
+        commentId: 123,
+        body: "--force is now rejected",
+      },
+    );
   });
 
   await t.test("parses # prefixed comment_id and pr_number", () => {
@@ -1698,8 +1919,21 @@ test("github-pr skill - parseReplyArgs unit tests", async (t) => {
       prNumber: 448,
       commentId: 123,
       body: "URL reply",
+      prUrl: "https://github.com/owner/repo/pull/448",
     });
   });
+
+  await t.test(
+    "does not treat a non-anchored /pull/N string as a PR URL",
+    () => {
+      const res = parseReplyArgs(["123", "see", "notes/pull/5"]);
+      assert.deepStrictEqual(res, {
+        prNumber: undefined,
+        commentId: 123,
+        body: "see notes/pull/5",
+      });
+    },
+  );
 
   await t.test("parses branch target in parseReplyArgs", () => {
     const res1 = parseReplyArgs(["feature-branch", "123", "Branch reply"]);
@@ -1758,7 +1992,22 @@ test("github-pr skill - parseReplyArgs unit tests", async (t) => {
         prNumber: undefined,
         commentId: "PRRT_abc",
         body: "Thread reply",
+        pinCurrent: true,
       });
+
+      // Only an explicit '-p current' pins the current PR; positional 'current' is the default
+      assert.strictEqual(
+        parseReplyArgs(["-p", "current", "123", "-m", "x"]).pinCurrent,
+        true,
+      );
+      assert.strictEqual(
+        parseReplyArgs(["current", "123", "x"]).pinCurrent,
+        undefined,
+      );
+      assert.strictEqual(
+        parseReplyArgs(["123", "-p", "42", "-m", "x"]).pinCurrent,
+        undefined,
+      );
     },
   );
 
@@ -1769,6 +2018,36 @@ test("github-pr skill - parseReplyArgs unit tests", async (t) => {
 });
 
 test("github-pr skill - parseResolveArgs unit tests", async (t) => {
+  await t.test("sets pinCurrent only for an explicit '-p current'", () => {
+    assert.strictEqual(
+      parseResolveArgs(["-p", "current", "123"]).pinCurrent,
+      true,
+    );
+    assert.strictEqual(
+      parseResolveArgs(["--pr", "current", "PRRT_abc"]).pinCurrent,
+      true,
+    );
+    assert.strictEqual(
+      parseResolveArgs(["current", "123"]).pinCurrent,
+      undefined,
+    );
+    assert.strictEqual(parseResolveArgs(["123"]).pinCurrent, undefined);
+    assert.strictEqual(
+      parseResolveArgs(["-p", "42", "123"]).pinCurrent,
+      undefined,
+    );
+  });
+
+  await t.test("rejects a non-positive PR number", () => {
+    const zero = {
+      error: "The PR number must be a positive integer.",
+      unresolve: false,
+    };
+    assert.deepStrictEqual(parseResolveArgs(["-p", "0", "PRRT_x"]), zero);
+    assert.deepStrictEqual(parseResolveArgs(["#0", "PRRT_x"]), zero);
+    assert.deepStrictEqual(parseResolveArgs(["PRRT_x", "0"]), zero);
+  });
+
   await t.test("returns empty object when args is empty", () => {
     assert.deepStrictEqual(parseResolveArgs([]), { unresolve: false });
     assert.deepStrictEqual(parseResolveArgs(undefined), { unresolve: false });
@@ -1880,8 +2159,44 @@ test("github-pr skill - parseResolveArgs unit tests", async (t) => {
       prNumber: 448,
       prTarget: "448",
       unresolve: false,
+      prUrl: "https://github.com/owner/repo/pull/448",
     });
   });
+
+  await t.test(
+    "rejects mistyped flags so a typo never resolves the thread",
+    () => {
+      assert.deepStrictEqual(parseResolveArgs(["PRRT_x", "--unresolved"]), {
+        error: "Unknown option: --unresolved",
+        unresolve: false,
+      });
+      assert.deepStrictEqual(parseResolveArgs(["PRRT_x", "-u"]), {
+        error: "Unknown option: -u",
+        unresolve: false,
+      });
+    },
+  );
+
+  await t.test(
+    "rejects -p without a value and extra positional arguments",
+    () => {
+      assert.deepStrictEqual(parseResolveArgs(["PRRT_x", "-p"]), {
+        error: "Option '-p' requires a value.",
+        unresolve: false,
+      });
+      assert.deepStrictEqual(parseResolveArgs(["42", "PRRT_x", "extra"]), {
+        error: "Unexpected argument: extra",
+        unresolve: false,
+      });
+      assert.deepStrictEqual(
+        parseResolveArgs(["-p", "42", "PRRT_x", "extra", "--unresolve"]),
+        {
+          error: "Unexpected argument: extra",
+          unresolve: true,
+        },
+      );
+    },
+  );
 
   await t.test(
     "parses -p and --pr flags unambiguously in parseResolveArgs",
@@ -1991,6 +2306,42 @@ test("github-pr skill - respondComment unit tests", async (t) => {
 });
 
 test("github-pr skill - parseRespondArgs unit tests", async (t) => {
+  await t.test("rejects a non-positive PR number", () => {
+    const zero = { error: "The PR number must be a positive integer." };
+    assert.deepStrictEqual(
+      parseRespondArgs(["-p", "0", "general", "hi"]),
+      zero,
+    );
+    assert.deepStrictEqual(parseRespondArgs(["#0", "general", "hi"]), zero);
+    assert.strictEqual(
+      parseRespondArgs(["#10", "general", "hi"]).prTarget,
+      "#10",
+    );
+  });
+
+  await t.test("sets pinCurrent only for an explicit '-p current'", () => {
+    assert.strictEqual(
+      parseRespondArgs(["-p", "current", "PRRT_abc", "Thanks"]).pinCurrent,
+      true,
+    );
+    assert.strictEqual(
+      parseRespondArgs(["--pr", "current", "-m", "Thanks"]).pinCurrent,
+      true,
+    );
+    assert.strictEqual(
+      parseRespondArgs(["current", "PRRT_abc", "Thanks"]).pinCurrent,
+      undefined,
+    );
+    assert.strictEqual(
+      parseRespondArgs(["PRRT_abc", "Thanks"]).pinCurrent,
+      undefined,
+    );
+    assert.strictEqual(
+      parseRespondArgs(["-p", "42", "general", "hi"]).pinCurrent,
+      undefined,
+    );
+  });
+
   await t.test("returns empty object when args is empty", () => {
     assert.deepStrictEqual(parseRespondArgs([]), {});
     assert.deepStrictEqual(parseRespondArgs(), {});
@@ -2059,19 +2410,73 @@ test("github-pr skill - parseRespondArgs unit tests", async (t) => {
     });
   });
 
-  await t.test("parses [pr_number, ...words] with omitted commentId", () => {
-    const res = parseRespondArgs([
-      "448",
-      "Direct",
-      "note",
-      "without",
-      "general",
-    ]);
-    assert.deepStrictEqual(res, {
-      prTarget: "448",
-      commentId: "general",
-      body: "Direct note without general",
+  await t.test(
+    "parses [pr_number, quoted body] and [#pr_number, ...words] with omitted commentId",
+    () => {
+      assert.deepStrictEqual(
+        parseRespondArgs(["448", "Direct note without general"]),
+        {
+          prTarget: "448",
+          commentId: "general",
+          body: "Direct note without general",
+        },
+      );
+      assert.deepStrictEqual(
+        parseRespondArgs(["#448", "Direct", "note", "without", "general"]),
+        {
+          prTarget: "#448",
+          commentId: "general",
+          body: "Direct note without general",
+        },
+      );
+    },
+  );
+
+  await t.test(
+    "rejects a bare leading number followed by unquoted words as ambiguous",
+    () => {
+      const res = parseRespondArgs(["5", "files", "changed"]);
+      assert.ok(res.error);
+      assert.match(res.error, /^Ambiguous arguments: '5'/);
+      assert.strictEqual(res.body, undefined);
+    },
+  );
+
+  await t.test("rejects unknown options and -m / -p without a value", () => {
+    assert.deepStrictEqual(parseRespondArgs(["--dry-run", "text"]), {
+      error:
+        "Unknown option: --dry-run. Use -m for a body that starts with '-'.",
     });
+    assert.deepStrictEqual(parseRespondArgs(["general", "-m"]), {
+      error: "Option '-m' requires a value.",
+    });
+    assert.deepStrictEqual(parseRespondArgs(["-p"]), {
+      error: "Option '-p' requires a value.",
+    });
+  });
+
+  await t.test("parses -p / --pr with an optional comment ID", () => {
+    assert.deepStrictEqual(parseRespondArgs(["-p", "5", "files", "changed"]), {
+      prTarget: "5",
+      commentId: "general",
+      body: "files changed",
+    });
+    assert.deepStrictEqual(
+      parseRespondArgs(["--pr", "448", "999", "-m", "Addressed"]),
+      {
+        prTarget: "448",
+        commentId: 999,
+        body: "Addressed",
+      },
+    );
+    assert.deepStrictEqual(
+      parseRespondArgs(["-p", "feat-x", "general", "Overall", "LGTM"]),
+      {
+        prTarget: "feat-x",
+        commentId: "general",
+        body: "Overall LGTM",
+      },
+    );
   });
 
   await t.test("parses bare words targeting current PR", () => {
@@ -2160,8 +2565,9 @@ test("github-pr skill - parseRespondArgs unit tests", async (t) => {
       "general",
       "URL comment",
     ]);
+    // The URL is kept as the target so findPR can check that it belongs to the target repository
     assert.deepStrictEqual(res, {
-      prTarget: "448",
+      prTarget: "https://github.com/owner/repo/pull/448",
       commentId: "general",
       body: "URL comment",
     });
@@ -2270,6 +2676,22 @@ test("github-pr skill - parseUpdateArgs unit tests", async (t) => {
       title: undefined,
       body: "Updated body only",
     });
+
+    const res4 = parseUpdateArgs(["--body-file", "path/to/desc.md", "448"]);
+    assert.deepStrictEqual(res4, {
+      prTarget: "448",
+      title: undefined,
+      body: undefined,
+      bodyFile: "path/to/desc.md",
+    });
+
+    const res5 = parseUpdateArgs(["-F=path/to/desc.md", "current"]);
+    assert.deepStrictEqual(res5, {
+      prTarget: "current",
+      title: undefined,
+      body: undefined,
+      bodyFile: "path/to/desc.md",
+    });
   });
 
   await t.test(
@@ -2295,6 +2717,1292 @@ test("github-pr skill - parseUpdateArgs unit tests", async (t) => {
         body: undefined,
         state: "open",
       });
+    },
+  );
+
+  await t.test("printHelp documents -F and --body-file options", () => {
+    let captured = "";
+    const origLog = console.log;
+    try {
+      console.log = (msg) => {
+        captured += msg + "\n";
+      };
+      printUpdateHelp();
+      assert.ok(captured.includes("-F, --body-file <path>"));
+      assert.ok(captured.includes("--body-file path"));
+    } finally {
+      console.log = origLog;
+    }
+  });
+
+  await t.test(
+    "parseUpdateArgs returns error when option requires value but is at end of args",
+    () => {
+      const res1 = parseUpdateArgs(["99", "-t", "Title", "--body-file"]);
+      assert.deepStrictEqual(res1, {
+        error: "Option '--body-file' requires a value.",
+      });
+
+      const res2 = parseUpdateArgs(["-t"]);
+      assert.deepStrictEqual(res2, { error: "Option '-t' requires a value." });
+
+      const res3 = parseUpdateArgs(["-b"]);
+      assert.deepStrictEqual(res3, { error: "Option '-b' requires a value." });
+
+      const res4 = parseUpdateArgs(["-s"]);
+      assert.deepStrictEqual(res4, { error: "Option '-s' requires a value." });
+    },
+  );
+
+  await t.test(
+    "parseUpdateArgs returns error when option requires value but is empty with =",
+    () => {
+      const res1 = parseUpdateArgs(["99", "-t", "Title", "--body-file="]);
+      assert.deepStrictEqual(res1, {
+        error: "Option '--body-file' requires a value.",
+      });
+
+      const res2 = parseUpdateArgs(["-F="]);
+      assert.deepStrictEqual(res2, { error: "Option '-F' requires a value." });
+
+      const res3 = parseUpdateArgs(["--title="]);
+      assert.deepStrictEqual(res3, {
+        error: "Option '--title' requires a value.",
+      });
+
+      const res4 = parseUpdateArgs(["-b="]);
+      assert.deepStrictEqual(res4, { error: "Option '-b' requires a value." });
+
+      const res5 = parseUpdateArgs(["--state="]);
+      assert.deepStrictEqual(res5, {
+        error: "Option '--state' requires a value.",
+      });
+    },
+  );
+});
+
+test("github-pr skill - parseCreateArgs unit tests", async (t) => {
+  await t.test("returns empty object when args is empty or undefined", () => {
+    assert.deepStrictEqual(parseCreateArgs([]), {});
+    assert.deepStrictEqual(parseCreateArgs(null), {});
+  });
+
+  await t.test("parses positional title and body arguments", () => {
+    const res1 = parseCreateArgs([
+      "feat: new feature",
+      "Detailed PR description",
+    ]);
+    assert.deepStrictEqual(res1, {
+      title: "feat: new feature",
+      body: "Detailed PR description",
+      draft: false,
+      json: false,
+    });
+
+    const res2 = parseCreateArgs(["fix: bug fix"]);
+    assert.deepStrictEqual(res2, {
+      title: "fix: bug fix",
+      draft: false,
+      json: false,
+    });
+  });
+
+  await t.test(
+    "parses flags for title, body, head, base, draft, repo, and json",
+    () => {
+      const res1 = parseCreateArgs([
+        "-t",
+        "feat: flag title",
+        "-b",
+        "Flag body",
+        "--head",
+        "feature-branch",
+        "--base",
+        "main",
+        "-d",
+        "-r",
+        "rancher/repo",
+        "--json",
+      ]);
+      assert.deepStrictEqual(res1, {
+        title: "feat: flag title",
+        body: "Flag body",
+        head: "feature-branch",
+        base: "main",
+        repo: "rancher/repo",
+        draft: true,
+        json: true,
+      });
+
+      const res2 = parseCreateArgs([
+        "--title=Equals title",
+        "--message=Equals message",
+        "--head=branch-a",
+        "--base=dev",
+        "--draft",
+        "--repo=owner/repo",
+      ]);
+      assert.deepStrictEqual(res2, {
+        title: "Equals title",
+        body: "Equals message",
+        head: "branch-a",
+        base: "dev",
+        repo: "owner/repo",
+        draft: true,
+        json: false,
+      });
+    },
+  );
+
+  await t.test(
+    "returns an error when a value option is missing its value",
+    () => {
+      assert.deepStrictEqual(parseCreateArgs(["-t"]), {
+        error: "Option '-t' requires a value.",
+      });
+      assert.deepStrictEqual(parseCreateArgs(["--body"]), {
+        error: "Option '--body' requires a value.",
+      });
+      assert.deepStrictEqual(parseCreateArgs(["--head="]), {
+        error: "Option '--head' requires a value.",
+      });
+      assert.deepStrictEqual(parseCreateArgs(["--title="]), {
+        error: "Option '--title' requires a value.",
+      });
+    },
+  );
+
+  await t.test(
+    "rejects option-like values for title, repo, head, and base",
+    () => {
+      assert.deepStrictEqual(parseCreateArgs(["--repo", "--draft"]), {
+        error: "Option '--repo' requires a value.",
+      });
+      assert.deepStrictEqual(parseCreateArgs(["-r", "-d"]), {
+        error: "Option '-r' requires a value.",
+      });
+      assert.deepStrictEqual(parseCreateArgs(["--head", "--json"]), {
+        error: "Option '--head' requires a value.",
+      });
+      assert.deepStrictEqual(parseCreateArgs(["--base=-x"]), {
+        error: "Option '--base' requires a value.",
+      });
+      assert.deepStrictEqual(parseCreateArgs(["-t", "--draft"]), {
+        error: "Option '-t' requires a value.",
+      });
+    },
+  );
+
+  await t.test("accepts dash-prefixed and explicitly empty body values", () => {
+    assert.deepStrictEqual(
+      parseCreateArgs(["-t", "docs: list", "-b", "- item one"]),
+      {
+        title: "docs: list",
+        body: "- item one",
+        draft: false,
+        json: false,
+      },
+    );
+    assert.deepStrictEqual(parseCreateArgs(["-t", "docs: empty", "-b", ""]), {
+      title: "docs: empty",
+      body: "",
+      draft: false,
+      json: false,
+    });
+    assert.deepStrictEqual(parseCreateArgs(["-t", "docs: empty", "--body="]), {
+      title: "docs: empty",
+      body: "",
+      draft: false,
+      json: false,
+    });
+    assert.deepStrictEqual(
+      parseCreateArgs(["-t", "docs: rule", "-b", "---\nfooter"]),
+      {
+        title: "docs: rule",
+        body: "---\nfooter",
+        draft: false,
+        json: false,
+      },
+    );
+  });
+
+  await t.test("rejects option-like body values", () => {
+    assert.deepStrictEqual(parseCreateArgs(["-t", "x", "--body", "--draft"]), {
+      error: "Option '--body' requires a value.",
+    });
+    assert.deepStrictEqual(parseCreateArgs(["-t", "x", "--body=--draft"]), {
+      error: "Option '--body' requires a value.",
+    });
+    assert.deepStrictEqual(parseCreateArgs(["-t", "x", "-m", "-d"]), {
+      error: "Option '-m' requires a value.",
+    });
+  });
+
+  await t.test("rejects unknown option-like tokens", () => {
+    assert.deepStrictEqual(parseCreateArgs(["-t", "x", "--force"]), {
+      error: "Unknown option '--force'.",
+    });
+    assert.deepStrictEqual(parseCreateArgs(["-t", "x", "-5"]), {
+      error: "Unknown option '-5'.",
+    });
+  });
+});
+
+test("github-pr skill - createPR unit tests", async (t) => {
+  await t.test("throws when title is empty or missing", async () => {
+    await assert.rejects(
+      async () => {
+        await createPR({
+          octokit: {},
+          owner: "rancher",
+          repo: "terraform-provider-file",
+          title: "",
+        });
+      },
+      { message: "PR title is required." },
+    );
+  });
+
+  await t.test("throws when head branch cannot be resolved", async () => {
+    t.mock.method(sys, "execFileAsync", async () => ({ stdout: "" }));
+    await assert.rejects(
+      async () => {
+        await createPR({
+          octokit: {},
+          owner: "rancher",
+          repo: "terraform-provider-file",
+          title: "feat: sample title",
+          head: "",
+        });
+      },
+      { message: /Unable to determine head branch/ },
+    );
+  });
+
+  await t.test(
+    "creates pull request successfully with base and draft",
+    async () => {
+      let capturedPayload = null;
+      const mockOctokit = {
+        rest: {
+          pulls: {
+            create: async (payload) => {
+              capturedPayload = payload;
+              return {
+                data: {
+                  number: 456,
+                  title: payload.title,
+                  html_url:
+                    "https://github.com/rancher/terraform-provider-file/pull/456",
+                  draft: payload.draft,
+                  base: { ref: payload.base },
+                  head: { ref: payload.head },
+                },
+              };
+            },
+          },
+        },
+      };
+
+      const res = await createPR({
+        octokit: mockOctokit,
+        owner: "rancher",
+        repo: "terraform-provider-file",
+        title: "feat: add git push skill",
+        body: "Detailed description here",
+        head: "add-commit-push-skills",
+        headOwner: "rancher",
+        base: "main",
+        draft: true,
+      });
+
+      assert.strictEqual(res.number, 456);
+      assert.strictEqual(res.title, "feat: add git push skill");
+      assert.deepStrictEqual(capturedPayload, {
+        owner: "rancher",
+        repo: "terraform-provider-file",
+        title: "feat: add git push skill",
+        body: "Detailed description here",
+        head: "add-commit-push-skills",
+        base: "main",
+        draft: true,
+      });
+    },
+  );
+
+  await t.test(
+    "formats head as headOwner:branch for cross-repository fork PRs",
+    async () => {
+      let capturedPayload = null;
+      const mockOctokit = {
+        rest: {
+          pulls: {
+            create: async (payload) => {
+              capturedPayload = payload;
+              return { data: { number: 457 } };
+            },
+          },
+        },
+      };
+
+      await createPR({
+        octokit: mockOctokit,
+        owner: "rancher",
+        repo: "terraform-provider-file",
+        title: "fix: cross-repo fork pr",
+        head: "my-feature",
+        headOwner: "matttrach",
+      });
+
+      assert.strictEqual(capturedPayload.head, "matttrach:my-feature");
+      assert.strictEqual(capturedPayload.base, "main");
+      assert.strictEqual(capturedPayload.draft, false);
+    },
+  );
+
+  await t.test("preserves head when already scoped with a colon", async () => {
+    let capturedPayload = null;
+    const mockOctokit = {
+      rest: {
+        pulls: {
+          create: async (payload) => {
+            capturedPayload = payload;
+            return { data: { number: 458 } };
+          },
+        },
+      },
+    };
+
+    await createPR({
+      octokit: mockOctokit,
+      owner: "rancher",
+      repo: "terraform-provider-file",
+      title: "fix: already scoped head",
+      head: "other-fork:my-feature",
+      headOwner: "matttrach",
+    });
+
+    assert.strictEqual(capturedPayload.head, "other-fork:my-feature");
+  });
+});
+
+test("github-pr skill - remediate_pr unit tests", async (t) => {
+  await t.test(
+    "isWindowsComment identifies Windows-specific suggestions and excludes POSIX comments",
+    () => {
+      assert.strictEqual(
+        isWindowsComment("Use PowerShell for execution"),
+        true,
+      );
+      assert.strictEqual(isWindowsComment("Check cmd.exe compatibility"), true);
+      assert.strictEqual(
+        isWindowsComment("This might fail on Windows systems"),
+        true,
+      );
+      assert.strictEqual(
+        isWindowsComment("Support win32 path separators"),
+        true,
+      );
+      assert.strictEqual(isWindowsComment("Run script.bat or setup.cmd"), true);
+      assert.strictEqual(
+        isWindowsComment("Handle backslash separator in path"),
+        true,
+      );
+      assert.strictEqual(
+        isWindowsComment("Check drive letter C:\\project"),
+        true,
+      );
+
+      assert.strictEqual(
+        isWindowsComment("Refactor async handler to return a promise"),
+        false,
+      );
+      assert.strictEqual(
+        isWindowsComment("Fix subject line length limit"),
+        false,
+      );
+      assert.strictEqual(isWindowsComment(""), false);
+      assert.strictEqual(isWindowsComment(null), false);
+    },
+  );
+
+  await t.test("normalizeThreads formats raw review threads cleanly", () => {
+    const raw = [
+      {
+        id: "PRRT_123",
+        isResolved: false,
+        comments: {
+          nodes: [
+            {
+              databaseId: 999,
+              path: "tools/validator.js",
+              line: 42,
+              author: { login: "copilot" },
+              body: "Fix logic error",
+            },
+          ],
+        },
+      },
+    ];
+
+    const normalized = normalizeThreads(raw);
+    assert.strictEqual(normalized.length, 1);
+    assert.deepStrictEqual(normalized[0], {
+      threadId: "PRRT_123",
+      isResolved: false,
+      path: "tools/validator.js",
+      line: 42,
+      author: "copilot",
+      body: "Fix logic error",
+      comments: [
+        {
+          id: 999,
+          author: "copilot",
+          body: "Fix logic error",
+          path: "tools/validator.js",
+          line: 42,
+        },
+      ],
+    });
+  });
+
+  await t.test(
+    "filterActionable separates resolved and Windows comments from actionable items",
+    () => {
+      const threads = [
+        {
+          threadId: "T1",
+          isResolved: true,
+          body: "Already done",
+          comments: [],
+        },
+        {
+          threadId: "T2",
+          isResolved: false,
+          body: "Add Windows powershell support",
+          comments: [],
+        },
+        {
+          threadId: "T3",
+          isResolved: false,
+          body: "Validate commit subject line length",
+          comments: [],
+        },
+      ];
+
+      const { actionable, ignored } = filterActionable(threads);
+      assert.strictEqual(actionable.length, 1);
+      assert.strictEqual(actionable[0].threadId, "T3");
+      assert.strictEqual(ignored.length, 2);
+      assert.strictEqual(ignored[0].threadId, "T1");
+      assert.strictEqual(ignored[1].threadId, "T2");
+    },
+  );
+
+  await t.test("chunkCycles partitions items into 2-item cycles", () => {
+    const items = ["A", "B", "C", "D", "E"];
+    const cycles = chunkCycles(items, 2);
+    assert.deepStrictEqual(cycles, [["A", "B"], ["C", "D"], ["E"]]);
+    assert.deepStrictEqual(chunkCycles([], 2), []);
+  });
+
+  await t.test("parseRemediateArgs handles defaults and CLI flags", () => {
+    assert.deepStrictEqual(parseRemediateArgs([]), { prTarget: "current" });
+    assert.deepStrictEqual(parseRemediateArgs(["458", "--json"]), {
+      prTarget: "458",
+      json: true,
+    });
+    assert.deepStrictEqual(
+      parseRemediateArgs(["--close", "PRRT_123", "-m", "Fixed issue"]),
+      {
+        prTarget: "current",
+        close: "PRRT_123",
+        message: "Fixed issue",
+      },
+    );
+  });
+
+  await t.test(
+    "parseRemediateArgs returns an error for missing or option-like values",
+    () => {
+      assert.deepStrictEqual(parseRemediateArgs(["--close"]), {
+        error: "Option '--close' requires a thread ID value.",
+      });
+      assert.deepStrictEqual(parseRemediateArgs(["-c", "--json"]), {
+        error: "Option '-c' requires a thread ID value.",
+      });
+      assert.deepStrictEqual(parseRemediateArgs(["--close="]), {
+        error: "Option '--close' requires a thread ID value.",
+      });
+      assert.deepStrictEqual(parseRemediateArgs(["-c=-m"]), {
+        error: "Option '-c' requires a thread ID value.",
+      });
+      assert.deepStrictEqual(parseRemediateArgs(["--close", "PRRT_1", "-m"]), {
+        error: "Option '-m' requires a value.",
+      });
+      assert.deepStrictEqual(parseRemediateArgs(["--message="]), {
+        error: "Option '--message' requires a value.",
+      });
+    },
+  );
+
+  await t.test(
+    "parseRemediateArgs accepts dash-prefixed message values",
+    () => {
+      assert.deepStrictEqual(
+        parseRemediateArgs(["-c", "PRRT_1", "-m", "- fixed in abc123"]),
+        {
+          prTarget: "current",
+          close: "PRRT_1",
+          message: "- fixed in abc123",
+        },
+      );
+    },
+  );
+
+  await t.test("parseRemediateArgs rejects option-like message values", () => {
+    assert.deepStrictEqual(
+      parseRemediateArgs(["--close", "PRRT_1", "--message", "--json"]),
+      {
+        error: "Option '--message' requires a value.",
+      },
+    );
+    assert.deepStrictEqual(parseRemediateArgs(["-c", "PRRT_1", "-m=--json"]), {
+      error: "Option '-m' requires a value.",
+    });
+  });
+
+  await t.test("parseRemediateArgs rejects unknown option-like tokens", () => {
+    assert.deepStrictEqual(parseRemediateArgs(["-5"]), {
+      error: "Unknown option '-5'.",
+    });
+    assert.deepStrictEqual(parseRemediateArgs(["458", "--force"]), {
+      error: "Unknown option '--force'.",
+    });
+  });
+
+  await t.test(
+    "parseRemediateArgs rejects empty or blank separated values",
+    () => {
+      assert.deepStrictEqual(parseRemediateArgs(["--close", "", "-m", "x"]), {
+        error: "Option '--close' requires a thread ID value.",
+      });
+      assert.deepStrictEqual(
+        parseRemediateArgs(["-c", "PRRT_1", "--message", ""]),
+        {
+          error: "Option '--message' requires a value.",
+        },
+      );
+      assert.deepStrictEqual(
+        parseRemediateArgs(["-c", "PRRT_1", "-m", "   "]),
+        {
+          error: "Option '-m' requires a value.",
+        },
+      );
+      assert.deepStrictEqual(parseRemediateArgs(["-c=  ", "-m", "x"]), {
+        error: "Option '-c' requires a thread ID value.",
+      });
+    },
+  );
+
+  await t.test(
+    "parseRemediateArgs requires --close and --message together",
+    () => {
+      assert.deepStrictEqual(parseRemediateArgs(["--close", "PRRT_1"]), {
+        error:
+          "Option --close requires -m/--message to specify the resolution explanation.",
+      });
+      assert.deepStrictEqual(parseRemediateArgs(["458", "-m", "Fixed"]), {
+        error: "Option -m/--message is only valid together with --close.",
+      });
+    },
+  );
+
+  await t.test("parseRemediateArgs rejects extra positional arguments", () => {
+    assert.deepStrictEqual(parseRemediateArgs(["458", "123abc"]), {
+      error:
+        "Unexpected extra argument '123abc'. Only one PR target is allowed.",
+    });
+    assert.deepStrictEqual(parseRemediateArgs(["458", "--json", "459"]), {
+      error: "Unexpected extra argument '459'. Only one PR target is allowed.",
+    });
+  });
+
+  await t.test(
+    "closeThread throws when threadId or message is missing",
+    async () => {
+      await assert.rejects(
+        async () => closeThread({ threadId: "", message: "test" }),
+        /Thread ID is required/,
+      );
+      await assert.rejects(
+        async () => closeThread({ threadId: "T1", message: "   " }),
+        /Reply message is required/,
+      );
+    },
+  );
+});
+
+test("github-pr skill - hide_copilot_review unit tests", async (t) => {
+  await t.test(
+    "isCopilotReview correctly identifies Copilot review summaries",
+    () => {
+      const validCopilotReview = {
+        author: { login: "copilot-pull-request-reviewer" },
+        body: "<!-- ccr-overview-v2 -->\n### 🟡 Changes recommended\nSummary...",
+      };
+      assert.strictEqual(isCopilotReview(validCopilotReview), true);
+
+      const humanReview = {
+        author: { login: "matttrach" },
+        body: "<!-- ccr-overview-v2 --> Changes recommended",
+      };
+      assert.strictEqual(isCopilotReview(humanReview), false);
+
+      const normalBotComment = {
+        author: { login: "copilot-pull-request-reviewer" },
+        body: "Regular line comment without review overview markers",
+      };
+      assert.strictEqual(isCopilotReview(normalBotComment), false);
+
+      assert.strictEqual(isCopilotReview(null), false);
+      assert.strictEqual(isCopilotReview({}), false);
+    },
+  );
+
+  await t.test(
+    "parseHideArgs handles defaults, dry-run, json, and target flags",
+    () => {
+      assert.deepStrictEqual(parseHideArgs([]), {
+        prTarget: "current",
+        dryRun: false,
+        json: false,
+      });
+
+      assert.deepStrictEqual(parseHideArgs(["458", "--dry-run", "--json"]), {
+        prTarget: "458",
+        dryRun: true,
+        json: true,
+      });
+
+      assert.deepStrictEqual(parseHideArgs(["-n", "-h"]), {
+        prTarget: "current",
+        dryRun: true,
+        json: false,
+        help: true,
+      });
+    },
+  );
+
+  await t.test("parseHideArgs rejects unknown option-like tokens", () => {
+    assert.deepStrictEqual(parseHideArgs(["-5"]), {
+      error: "Unknown option '-5'.",
+    });
+    assert.deepStrictEqual(parseHideArgs(["458", "--force"]), {
+      error: "Unknown option '--force'.",
+    });
+  });
+
+  await t.test("parseHideArgs rejects extra positional arguments", () => {
+    assert.deepStrictEqual(parseHideArgs(["458", "123abc"]), {
+      error:
+        "Unexpected extra argument '123abc'. Only one PR target is allowed.",
+    });
+    assert.deepStrictEqual(parseHideArgs(["current", "458"]), {
+      error: "Unexpected extra argument '458'. Only one PR target is allowed.",
+    });
+  });
+
+  await t.test("minimizeComment throws when subjectId is missing", async () => {
+    await assert.rejects(
+      async () => minimizeComment({ octokit: {}, subjectId: "" }),
+      /subjectId is required/,
+    );
+  });
+
+  await t.test(
+    "minimizeComment invokes GraphQL mutation with classifier",
+    async () => {
+      let capturedQuery = null;
+      let capturedVariables = null;
+      const mockOctokit = {
+        graphql: async (query, vars) => {
+          capturedQuery = query;
+          capturedVariables = vars;
+          return {
+            minimizeComment: {
+              minimizedComment: {
+                isMinimized: true,
+                minimizedReason: "resolved",
+              },
+            },
+          };
+        },
+      };
+
+      const res = await minimizeComment({
+        octokit: mockOctokit,
+        subjectId: "PRR_123",
+        classifier: "RESOLVED",
+      });
+
+      assert.strictEqual(res.isMinimized, true);
+      assert.strictEqual(res.minimizedReason, "resolved");
+      assert.ok(capturedQuery.includes("minimizeComment"));
+      assert.deepStrictEqual(capturedVariables, {
+        input: {
+          subjectId: "PRR_123",
+          classifier: "RESOLVED",
+        },
+      });
+    },
+  );
+
+  await t.test(
+    "hideResolvedCopilotReviews minimizes reviews when associated threads are resolved",
+    async () => {
+      const minimizedIds = [];
+      const mockOctokit = {
+        graphql: async (query, vars) => {
+          if (query.includes("MinimizeComment")) {
+            minimizedIds.push(vars.input.subjectId);
+            return {
+              minimizeComment: {
+                minimizedComment: {
+                  isMinimized: true,
+                  minimizedReason: "resolved",
+                },
+              },
+            };
+          }
+          return {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  nodes: [
+                    {
+                      id: "PRRT_1",
+                      isResolved: true,
+                      comments: { nodes: [{ databaseId: 101 }] },
+                    },
+                    {
+                      id: "PRRT_2",
+                      isResolved: true,
+                      comments: { nodes: [{ databaseId: 102 }] },
+                    },
+                  ],
+                },
+                reviews: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: [
+                    {
+                      id: "PRR_COPILOT_RESOLVED",
+                      databaseId: 501,
+                      author: { login: "copilot-pull-request-reviewer" },
+                      body: "<!-- ccr-overview-v2 -->\n### 🟡 Changes recommended",
+                      isMinimized: false,
+                      comments: {
+                        nodes: [{ databaseId: 101 }, { databaseId: 102 }],
+                      },
+                    },
+                    {
+                      id: "PRR_COPILOT_ALREADY_MINIMIZED",
+                      databaseId: 502,
+                      author: { login: "copilot-pull-request-reviewer" },
+                      body: "<!-- ccr-overview-v2 -->\n### 🟡 Changes recommended",
+                      isMinimized: true,
+                      comments: { nodes: [{ databaseId: 101 }] },
+                    },
+                  ],
+                },
+              },
+            },
+          };
+        },
+      };
+
+      const res = await hideResolvedCopilotReviews({
+        octokit: mockOctokit,
+        owner: "rancher",
+        repo: "terraform-provider-file",
+        prNumber: 458,
+      });
+
+      assert.strictEqual(res.hiddenCount, 1);
+      assert.strictEqual(res.hiddenReviews[0].id, "PRR_COPILOT_RESOLVED");
+      assert.deepStrictEqual(minimizedIds, ["PRR_COPILOT_RESOLVED"]);
+    },
+  );
+
+  await t.test(
+    "hideResolvedCopilotReviews skips minimization when associated threads are unresolved",
+    async () => {
+      const minimizedIds = [];
+      const mockOctokit = {
+        graphql: async (query, vars) => {
+          if (query.includes("MinimizeComment")) {
+            minimizedIds.push(vars.input.subjectId);
+            return {};
+          }
+          return {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  nodes: [
+                    {
+                      id: "PRRT_1",
+                      isResolved: false,
+                      comments: { nodes: [{ databaseId: 101 }] },
+                    },
+                  ],
+                },
+                reviews: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: [
+                    {
+                      id: "PRR_COPILOT_UNRESOLVED",
+                      databaseId: 503,
+                      author: { login: "copilot-pull-request-reviewer" },
+                      body: "<!-- ccr-overview-v2 -->\n### 🟡 Changes recommended",
+                      isMinimized: false,
+                      comments: { nodes: [{ databaseId: 101 }] },
+                    },
+                  ],
+                },
+              },
+            },
+          };
+        },
+      };
+
+      const res = await hideResolvedCopilotReviews({
+        octokit: mockOctokit,
+        owner: "rancher",
+        repo: "terraform-provider-file",
+        prNumber: 458,
+      });
+
+      assert.strictEqual(res.hiddenCount, 0);
+      assert.strictEqual(res.skippedReviews.length, 1);
+      assert.strictEqual(minimizedIds.length, 0);
+    },
+  );
+});
+
+test("github-pr skill - isOptionLike unit tests", () => {
+  for (const flag of ["-d", "--draft", "--json", "-m=x", "--body=--draft"]) {
+    assert.strictEqual(
+      isOptionLike(flag),
+      true,
+      `expected ${flag} to be option-like`,
+    );
+  }
+  for (const value of [
+    "",
+    "- item",
+    "---",
+    "-",
+    "-5",
+    "text",
+    undefined,
+    null,
+  ]) {
+    assert.strictEqual(
+      isOptionLike(value),
+      false,
+      `expected ${String(value)} not to be option-like`,
+    );
+  }
+});
+
+test("github-pr skill - parsePrTarget unit tests", async (t) => {
+  await t.test("returns null for the current PR", () => {
+    assert.strictEqual(parsePrTarget(undefined), null);
+    assert.strictEqual(parsePrTarget(null), null);
+    assert.strictEqual(parsePrTarget(""), null);
+    assert.strictEqual(parsePrTarget("current"), null);
+    assert.strictEqual(parsePrTarget("  current  "), null);
+  });
+
+  await t.test("returns the number for valid PR targets", () => {
+    assert.strictEqual(parsePrTarget("458"), 458);
+    assert.strictEqual(parsePrTarget("#458"), 458);
+    assert.strictEqual(parsePrTarget(" 458 "), 458);
+    assert.strictEqual(parsePrTarget(458), 458);
+  });
+
+  await t.test("throws for malformed PR targets", () => {
+    for (const bad of [
+      "123abc",
+      "abc",
+      "0",
+      "007",
+      "-5",
+      "1.5",
+      "#",
+      "99999999999999999999",
+      0,
+      -1,
+      1.5,
+      NaN,
+    ]) {
+      assert.throws(
+        () => parsePrTarget(bad),
+        /Invalid PR target/,
+        `expected ${String(bad)} to be rejected`,
+      );
+    }
+  });
+
+  await t.test(
+    "hideResolvedCopilotReviews rejects malformed or missing PR numbers before calling the API",
+    async () => {
+      const octokit = {
+        graphql: async () => {
+          throw new Error("graphql should not be called");
+        },
+      };
+      await assert.rejects(
+        () =>
+          hideResolvedCopilotReviews({
+            octokit,
+            owner: "o",
+            repo: "r",
+            prNumber: "12abc",
+          }),
+        /Invalid PR target/,
+      );
+      await assert.rejects(
+        () =>
+          hideResolvedCopilotReviews({
+            octokit,
+            owner: "o",
+            repo: "r",
+            prNumber: "current",
+          }),
+        /A PR number is required/,
+      );
+    },
+  );
+});
+
+test("github-pr skill - audit fixes (strict parsing, URL repo checks, GraphQL fallback)", async (t) => {
+  await t.test(
+    "parsePrUrl and isPrUrl accept only anchored GitHub PR URLs",
+    () => {
+      assert.deepStrictEqual(
+        parsePrUrl("https://github.com/Owner/Repo/pull/42"),
+        {
+          owner: "Owner",
+          repo: "Repo",
+          number: 42,
+        },
+      );
+      assert.deepStrictEqual(
+        parsePrUrl("https://github.com/o/r/pull/42/files#diff-1"),
+        {
+          owner: "o",
+          repo: "r",
+          number: 42,
+        },
+      );
+      for (const bad of [
+        "notes/pull/5",
+        "https://example.com/o/r/pull/5",
+        "https://github.com/o/r/issues/5",
+        42,
+        null,
+      ]) {
+        assert.strictEqual(
+          parsePrUrl(bad),
+          null,
+          `expected ${String(bad)} to be rejected`,
+        );
+        assert.strictEqual(isPrUrl(bad), false);
+      }
+    },
+  );
+
+  await t.test(
+    "assertPrUrlRepo returns the number for the target repo and throws for another repo",
+    () => {
+      assert.strictEqual(
+        assertPrUrlRepo(
+          "https://github.com/Rancher/TPF/pull/7",
+          "rancher",
+          "tpf",
+        ),
+        7,
+      );
+      assert.throws(
+        () =>
+          assertPrUrlRepo(
+            "https://github.com/other/x/pull/5",
+            "rancher",
+            "tpf",
+          ),
+        /points at other\/x, but the target repository is rancher\/tpf/,
+      );
+      assert.throws(
+        () => assertPrUrlRepo("nope", "rancher", "tpf"),
+        /Invalid PR URL/,
+      );
+    },
+  );
+
+  await t.test(
+    "findPR rejects a PR URL from another repository without calling the API",
+    async () => {
+      const octokit = {
+        rest: {
+          pulls: {
+            get: async () => {
+              throw new Error("pulls.get should not be called");
+            },
+          },
+        },
+      };
+      await assert.rejects(
+        () =>
+          findPR({
+            octokit,
+            owner: "rancher",
+            repo: "tpf",
+            target: "https://github.com/other/x/pull/5",
+          }),
+        /points at other\/x/,
+      );
+    },
+  );
+
+  await t.test(
+    "findPR accepts a PR URL for the target repository",
+    async () => {
+      let requested;
+      const octokit = {
+        rest: {
+          pulls: {
+            get: async (params) => {
+              requested = params;
+              return { data: { number: params.pull_number } };
+            },
+          },
+        },
+      };
+      const pr = await findPR({
+        octokit,
+        owner: "rancher",
+        repo: "tpf",
+        target: "https://github.com/rancher/tpf/pull/9",
+      });
+      assert.strictEqual(pr.number, 9);
+      assert.strictEqual(requested.pull_number, 9);
+    },
+  );
+
+  await t.test(
+    "findPR rejects an option-like target instead of scanning every PR",
+    async () => {
+      const octokit = {
+        paginate: async () => {
+          throw new Error("paginate should not be called");
+        },
+        rest: {
+          pulls: {
+            list: async () => {
+              throw new Error("pulls.list should not be called");
+            },
+          },
+        },
+      };
+      await assert.rejects(
+        () => findPR({ octokit, owner: "o", repo: "r", target: "--json" }),
+        /Invalid PR target/,
+      );
+    },
+  );
+
+  await t.test(
+    "readComments rejects a string PR URL from another repository",
+    async () => {
+      const octokit = { rest: {} };
+      await assert.rejects(
+        () =>
+          readComments({
+            octokit,
+            owner: "o",
+            repo: "r",
+            prNumber: "https://github.com/other/x/pull/5",
+          }),
+        /points at other\/x/,
+      );
+    },
+  );
+
+  await t.test(
+    "readComments rethrows GraphQL authentication and permission errors",
+    async () => {
+      const restCalled = [];
+      const base = {
+        paginate: async (method) => {
+          restCalled.push(method.name);
+          return [];
+        },
+        rest: {
+          issues: { listComments: { name: "listComments" } },
+          pulls: { listReviewComments: { name: "listReviewComments" } },
+        },
+      };
+      const statusErr = Object.assign(new Error("Bad credentials"), {
+        status: 401,
+      });
+      await assert.rejects(
+        () =>
+          readComments({
+            octokit: {
+              ...base,
+              graphql: async () => {
+                throw statusErr;
+              },
+            },
+            owner: "o",
+            repo: "r",
+            prNumber: 1,
+          }),
+        /Bad credentials/,
+      );
+      const forbidden = Object.assign(new Error("Resource not accessible"), {
+        errors: [{ type: "FORBIDDEN" }],
+      });
+      await assert.rejects(
+        () =>
+          readComments({
+            octokit: {
+              ...base,
+              graphql: async () => {
+                throw forbidden;
+              },
+            },
+            owner: "o",
+            repo: "r",
+            prNumber: 1,
+          }),
+        /Resource not accessible/,
+      );
+      assert.ok(
+        !restCalled.includes("listReviewComments"),
+        "REST fallback must not run on auth errors",
+      );
+      assert.ok(isGraphqlAuthError({ errors: [{ type: "UNAUTHORIZED" }] }));
+      assert.ok(!isGraphqlAuthError(new Error("timeout")));
+    },
+  );
+
+  await t.test(
+    "readComments warns on stderr when it falls back to REST",
+    async () => {
+      const origError = console.error;
+      const messages = [];
+      console.error = (msg) => messages.push(String(msg));
+      try {
+        const res = await readComments({
+          octokit: {
+            paginate: async () => [],
+            graphql: async () => {
+              throw new Error("Something went wrong\nwith details");
+            },
+            rest: {
+              issues: { listComments: { name: "listComments" } },
+              pulls: { listReviewComments: { name: "listReviewComments" } },
+            },
+          },
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+        });
+        assert.deepStrictEqual(res.reviewThreads, []);
+      } finally {
+        console.error = origError;
+      }
+      assert.strictEqual(messages.length, 1);
+      assert.match(
+        messages[0],
+        /GraphQL review thread query failed \(Something went wrong\); falling back to REST/,
+      );
+      assert.match(messages[0], /resolution status is unknown/);
+    },
+  );
+
+  await t.test(
+    "parseUpdateArgs rejects mistyped flags instead of writing them into the PR",
+    () => {
+      assert.deepStrictEqual(parseUpdateArgs(["42", "--titel", "X"]), {
+        error: "Unknown option: --titel",
+      });
+      assert.deepStrictEqual(parseUpdateArgs(["42", "--draft"]), {
+        error: "Unknown option: --draft",
+      });
+      assert.deepStrictEqual(parseUpdateArgs(["--title", "T", "--draft"]), {
+        error: "Unknown option: --draft",
+      });
+      assert.deepStrictEqual(parseUpdateArgs(["--titel=X"]), {
+        error: "Unknown option: --titel",
+      });
+    },
+  );
+
+  await t.test(
+    "parseUpdateArgs rejects option-like flag values, bad state, and extra positionals",
+    () => {
+      assert.deepStrictEqual(parseUpdateArgs(["--title", "--body", "x"]), {
+        error: "Option '--title' requires a value.",
+      });
+      assert.deepStrictEqual(parseUpdateArgs(["--state", "merged"]), {
+        error: "Invalid state 'merged'. Expected 'open' or 'closed'.",
+      });
+      assert.deepStrictEqual(parseUpdateArgs(["42", "extra", "-t", "T"]), {
+        error: "Unexpected argument: extra",
+      });
+      assert.deepStrictEqual(parseUpdateArgs(["--title=-x: fix", "42"]), {
+        prTarget: "42",
+        title: "-x: fix",
+        body: undefined,
+      });
+    },
+  );
+
+  await t.test("parseUpdateArgs validates the PR target", () => {
+    assert.match(
+      parseUpdateArgs(["#0", "-t", "T"]).error,
+      /Invalid PR target '#0'/,
+    );
+    assert.match(
+      parseUpdateArgs(["https://example.com/x", "-t", "T"]).error,
+      /Invalid PR target/,
+    );
+    assert.match(
+      parseUpdateArgs(["007", "Title", "Body"]).error,
+      /Invalid PR target '007'/,
+    );
+    assert.deepStrictEqual(parseUpdateArgs(["my-branch", "-t", "T"]), {
+      prTarget: "my-branch",
+      title: "T",
+      body: undefined,
+    });
+  });
+
+  await t.test(
+    "runCli does not call the API when an unknown flag is given",
+    async () => {
+      const errors = [];
+      const res = await runUpdateCli(["42", "--titel", "X"], {
+        error: (m) => errors.push(m),
+        getRepoDetails: async () => {
+          throw new Error("should not resolve repo");
+        },
+      });
+      assert.strictEqual(res.exitCode, 1);
+      assert.match(errors[0], /Unknown option: --titel/);
     },
   );
 });

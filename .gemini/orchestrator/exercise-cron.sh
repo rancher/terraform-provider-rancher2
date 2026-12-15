@@ -36,23 +36,31 @@ parse_args() {
 run_exercise() {
   local script_dir
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
-  local project_dir
-  project_dir="$(cd "${script_dir}/../.." >/dev/null 2>&1 && pwd)"
-
-  cd "${project_dir}"
+  local project_dir="${script_dir}/.."
+  local repo_root="${project_dir}/.."
 
   # Source environment variables for headless cron execution
-  if [[ -f ".variables" ]]; then
+  if [[ -f "${repo_root}/.dev/variables.sh" ]]; then
     # shellcheck disable=SC1091,SC1090
-    source .variables
+    source "${repo_root}/.dev/variables.sh"
+  elif [[ -f "${repo_root}/.variables" ]]; then
+    # shellcheck disable=SC1091,SC1090
+    source "${repo_root}/.variables"
   fi
   if [[ -f "${HOME}/.config/gemini/default" ]]; then
     # shellcheck disable=SC1091,SC1090
     source "${HOME}/.config/gemini/default"
   fi
 
-  # Execute exercise-agents.js directly
-  node "${script_dir}/exercise-agents.js"
+  cd "${repo_root}"
+
+  # Execute exercise-agents.js directly using Nix if available, otherwise fallback to local node
+  if command -v nix >/dev/null 2>&1 && [[ -f "${repo_root}/.dev/flake.nix" ]]; then
+    nix develop "${repo_root}/.dev" -c node "${script_dir}/exercise-agents.js"
+  else
+    # Fallback to local node if nix is unavailable
+    node "${script_dir}/exercise-agents.js"
+  fi
 }
 
 main() {

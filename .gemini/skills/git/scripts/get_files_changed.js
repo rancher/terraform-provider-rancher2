@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { simpleGit } from "simple-git";
 import { PREFERRED_DEFAULT_BRANCHES } from "./create-branch.js";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Lists modified files and branch diff status vs main/master.
@@ -112,6 +113,11 @@ export function parseFilesChangedArgs(args = []) {
       }
     } else if (a.startsWith("-b=") || a.startsWith("--base=")) {
       baseBranch = a.slice(a.indexOf("=") + 1);
+      if (!baseBranch) {
+        throw new Error(
+          `Flag '${a.slice(0, a.indexOf("="))}' requires a value.`,
+        );
+      }
     } else if (!baseBranch && a && !a.startsWith("-")) {
       if (
         PREFERRED_DEFAULT_BRANCHES.includes(a) ||
@@ -170,9 +176,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

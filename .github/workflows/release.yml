@@ -165,6 +165,16 @@ jobs:
             const { default: script } = await import(scriptPath);
             await script({ github, context, core, process });
 
+      - name: "Get Issues Token"
+        id: get-issues-token
+        if: "contains(inputs.tag, 'rc')"
+        # https://github.com/rancher-eio/read-vault-secrets/commits
+        uses: rancher-eio/read-vault-secrets@dfae8acd43a9e170fca5f90168da22f814fe4e9a # main
+        with:
+          # Token permissions: issues: write, project: write
+          secrets: |
+            github/token/rancher--terraform-provider-rancher2--issues--write token | GITHUB_ISSUES_TOKEN
+
       - name: "Find Issues and Create Comments"
         id: find-issues-create-comments
         if: "contains(inputs.tag, 'rc')"
@@ -173,9 +183,10 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           BRANCH: ${{ inputs.branch }}
+          GITHUB_ISSUES_TOKEN: ${{ env.GITHUB_ISSUES_TOKEN }}
           SCRIPT_MODE: rc-notify
         with:
           script: |
             const scriptPath = `${process.env.GITHUB_WORKSPACE}/.github/workflows/scripts/releases.js`;
             const { default: script } = await import(scriptPath);
-            await script({github, context, core, process});
+            await script({ github, context, core, process, getOctokit: typeof getOctokit === 'function' ? getOctokit : undefined });

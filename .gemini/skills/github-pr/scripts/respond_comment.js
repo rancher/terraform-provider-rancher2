@@ -1,7 +1,14 @@
 #!/usr/bin/env node
-import { getOctokit, getRepoDetails } from "./auth.js";
+import {
+  getOctokit,
+  getRepoDetails,
+  isOptionLike,
+  isPrUrl,
+  parsePrUrl,
+} from "./auth.js";
 import { findPR } from "./find_pr.js";
 import { replyComment } from "./reply-comment.js";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Adds a general comment or replies to an inline comment on a pull request.
@@ -61,25 +68,51 @@ export async function respondComment({
  * - [pr_target, comment_id, ...body]
  * - [pr_target, 'general', ...body]
  * - ['general', ...body]
- * - [pr_target, ...body]
+ * - [pr_target, body] (a bare PR number followed by two or more body tokens is rejected as ambiguous;
+ *   a single token after it is the body, because shell quoting is not visible in argv)
  * - [...body]
+ * - [-p pr_target] [comment_id_or_general] [-m body]
+ * Unknown options and options without a value return `{ error }`.
  * @param {Array<string>} args
- * @returns {{prTarget?: string, commentId?: string|number, body?: string}}
+ * A PR number that is not positive (e.g. '#0' or '-p 0') is an error.
+ * `-p current` sets `pinCurrent`: the current branch must have an open PR, even for a thread reply.
+ * A positional or default 'current' lets a PRRT_ thread reply proceed without a PR.
+ * @returns {{prTarget?: string, commentId?: string|number, body?: string, pinCurrent?: boolean, error?: string}}
  */
 export function parseRespondArgs(args) {
+  const parsed = parseRespondArgsLoose(args);
+  if (parsed.error) {
+    return parsed;
+  }
+  if (/^#?0+$/.test(String(parsed.prTarget ?? "").trim())) {
+    return { error: "The PR number must be a positive integer." };
+  }
+  // Same lookup the loose parser uses for -p/--pr, so both agree on which argument is the target
+  const prIndex = (args || []).findIndex((a) => a === "-p" || a === "--pr");
+  if (prIndex !== -1 && String(args[prIndex + 1]).trim() === "current") {
+    parsed.pinCurrent = true;
+  }
+  return parsed;
+}
+
+/**
+ * Positional parsing behind parseRespondArgs; the PR number is not range-checked here.
+ * @param {Array<string>} args
+ * @returns {{prTarget?: string, commentId?: string|number, body?: string, error?: string}}
+ */
+function parseRespondArgsLoose(args) {
   if (!args || args.length === 0) {
     return {};
   }
 
-  const isUrl = (v) => /\/pull\/(\d+)/.test(String(v || ""));
+  const isUrl = (v) => isPrUrl(String(v || ""));
   const isNum = (v) => /^#?\d+$/.test(String(v || "").trim()) || isUrl(v);
   const toNum = (v) => {
-    const s = String(v).trim();
-    const urlMatch = s.match(/\/pull\/(\d+)/);
-    if (urlMatch) {
-      return parseInt(urlMatch[1], 10);
+    const parsed = parsePrUrl(String(v));
+    if (parsed) {
+      return parsed.number;
     }
-    return parseInt(s.replace(/^#/, ""), 10);
+    return parseInt(String(v).trim().replace(/^#/, ""), 10);
   };
   const isRef = (v) => isNum(v) || String(v || "").startsWith("PRRT_");
   const toRef = (v) =>
@@ -91,10 +124,58 @@ export function parseRespondArgs(args) {
 
   let cleanArgs = [...args];
   let explicitBody = null;
+  let explicitPr = null;
+
+  const prIndex = cleanArgs.findIndex((a) => a === "-p" || a === "--pr");
+  if (prIndex !== -1) {
+    const rawPr = cleanArgs[prIndex + 1];
+    if (rawPr === undefined || rawPr.trim() === "" || isOptionLike(rawPr)) {
+      return { error: `Option '${cleanArgs[prIndex]}' requires a value.` };
+    }
+    explicitPr = rawPr.trim();
+    cleanArgs.splice(prIndex, 2);
+  }
+
   const mIndex = cleanArgs.findIndex((a) => a === "-m" || a === "--body");
-  if (mIndex !== -1 && mIndex + 1 < cleanArgs.length) {
+  if (mIndex !== -1) {
+    if (
+      mIndex + 1 >= cleanArgs.length ||
+      cleanArgs
+        .slice(mIndex + 1)
+        .join(" ")
+        .trim() === ""
+    ) {
+      return { error: `Option '${cleanArgs[mIndex]}' requires a value.` };
+    }
     explicitBody = cleanArgs.slice(mIndex + 1).join(" ");
     cleanArgs = cleanArgs.slice(0, mIndex);
+  }
+
+  // Never post a mistyped flag (e.g. '--dry-run') as comment text
+  const unknown = cleanArgs.find((a) => isOptionLike(a));
+  if (unknown) {
+    return {
+      error: `Unknown option: ${unknown}. Use -m for a body that starts with '-'.`,
+    };
+  }
+
+  if (explicitPr !== null) {
+    prTarget = explicitPr;
+    const first = cleanArgs[0];
+    if (first === "general" || first === "0") {
+      bodyTokens = cleanArgs.slice(1);
+    } else if (
+      first !== undefined &&
+      isRef(first) &&
+      (cleanArgs.length >= 2 || explicitBody !== null)
+    ) {
+      commentId = toRef(first);
+      bodyTokens = cleanArgs.slice(1);
+    } else {
+      bodyTokens = cleanArgs;
+    }
+    const body = (explicitBody || bodyTokens.join(" ")).trim();
+    return { prTarget, commentId, body };
   }
 
   if (cleanArgs.length === 0) {
@@ -128,21 +209,33 @@ export function parseRespondArgs(args) {
     ) {
       const second = cleanArgs[1];
       if (isUrl(first) && !isUrl(second)) {
-        prTarget = String(toNum(first));
+        prTarget = first;
         commentId = isRef(second) ? toRef(second) : "general";
       } else if (isUrl(second) && !isUrl(first)) {
-        prTarget = String(toNum(second));
+        prTarget = second;
         commentId = toNum(first);
       } else if (isNum(second) && toNum(first) > toNum(second)) {
         prTarget = String(toNum(second));
         commentId = toNum(first);
       } else {
-        prTarget = isUrl(first) ? String(toNum(first)) : first;
+        prTarget = first;
         commentId = isRef(second) ? toRef(second) : "general";
       }
       bodyTokens = cleanArgs.slice(2);
     } else {
-      prTarget = isUrl(first) ? String(toNum(first)) : first;
+      if (
+        /^\d+$/.test(first.trim()) &&
+        explicitBody === null &&
+        cleanArgs.length >= 3
+      ) {
+        // '5 files changed' must not post 'files changed' on PR #5
+        return {
+          error:
+            `Ambiguous arguments: '${first}' could be a PR number or part of the comment body. ` +
+            `Quote the body, use '#${first.trim()}' or '-p ${first.trim()}' for the PR, or pass the body with -m.`,
+        };
+      }
+      prTarget = first;
       commentId = "general";
       bodyTokens = cleanArgs.slice(1);
     }
@@ -171,6 +264,7 @@ export function parseRespondArgs(args) {
 export function printHelp() {
   console.log(`Usage: respond_comment.js [pr_number_or_current] [comment_id_or_general] "body"
    or: respond_comment.js [pr_number_or_current] [comment_id_or_general] -m "body"
+   or: respond_comment.js -p <pr_target> [comment_id_or_general] -m "body"
 
 Arguments:
   pr_number_or_current         PR number, URL, or 'current' (default: 'current')
@@ -178,8 +272,15 @@ Arguments:
   body                         Comment body text
 
 Options:
+  -p, --pr <pr_target>         Target PR number, URL, branch, or 'current' (unambiguous; '-p current'
+                               requires an open PR for the current branch, even for a thread reply)
   -m, --body <text>            Specify comment body explicitly
   -h, --help                   Show this help message
+
+Unknown options are rejected. A bare PR number followed by two or more unquoted words
+(e.g. '5 files changed') is rejected as ambiguous: quote the body, write the PR as '#5', or use
+-p / -m. A single argument after a bare number (e.g. '5 LGTM' or '5 "Looks good"') is posted on PR #5.
+A PR URL must point at the target repository.
 
 Environment Variables:
   GH_REPO / GITHUB_REPOSITORY  Target repository in 'owner/repo' format (overrides git remote detection)
@@ -194,7 +295,18 @@ async function main() {
     process.exit(0);
   }
 
-  const { prTarget, commentId, body } = parseRespondArgs(args);
+  const {
+    prTarget,
+    commentId,
+    body,
+    pinCurrent,
+    error: parseError,
+  } = parseRespondArgs(args);
+
+  if (parseError) {
+    console.error(`❌ Error: ${parseError}`);
+    process.exit(1);
+  }
 
   if (!body) {
     console.error(
@@ -216,7 +328,13 @@ async function main() {
     });
     prNumber = pr.number;
   } catch (err) {
-    if (!String(commentId).startsWith("PRRT_")) {
+    // A thread reply does not need a PR number, but an explicit PR target (including '-p current')
+    // that fails to resolve is an error
+    if (
+      pinCurrent ||
+      !String(commentId).startsWith("PRRT_") ||
+      prTarget !== "current"
+    ) {
       console.error(`❌ Error: ${err.message}`);
       process.exit(1);
     }
@@ -241,9 +359,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

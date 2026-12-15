@@ -1,16 +1,18 @@
 import assert from "node:assert";
+import { Buffer } from "node:buffer";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { amendCommit, parseAmendArgs } from "../scripts/amend.js";
 import {
   checkSpelling,
   createCommit,
-  createGitClient,
   DEFAULT_PRODUCT_ROOTS,
   fileAffectsProduct,
   getProductRoots,
   parseCommitArgs,
-  resolveGlobalGitConfig,
+  parseCommitOptions,
   validateCommit,
   validateCommitMessage,
   validateCommitTitle,
@@ -23,6 +25,7 @@ import {
   getBranchChanges,
   parseBranchChangesArgs,
 } from "../scripts/get_branch_changes.js";
+import { getCommitFiles } from "../scripts/get_commit_files.js";
 import {
   getCommitLog,
   parseCommitLogArgs,
@@ -44,10 +47,30 @@ import {
   parseStageOutput,
 } from "../scripts/get_staged_files.js";
 import {
+  CANONICAL_UPSTREAM_PATTERNS,
+  checkBranchAncestry,
+  parsePushArgs,
+  PROTECTED_BRANCHES,
+  assertPlainBranchName,
+  pushBranch,
+  validatePushTarget,
+} from "../scripts/push.js";
+import {
+  detectProductRoots,
+  readConfiguredProductRoots,
+  resolveProductRoots,
+} from "../scripts/product-roots.js";
+import {
   isExcludedByAIExclude,
   readIgnoredFile,
 } from "../scripts/read-ignored-file.js";
-import { stageFiles } from "../scripts/stage-files.js";
+import {
+  chunkPaths,
+  parseStageArgs as parseStageFilesArgs,
+  STAGE_CHUNK_MAX_BYTES,
+  STAGE_CHUNK_SIZE,
+  stageFiles,
+} from "../scripts/stage-files.js";
 import {
   checkBranchExists,
   getCurrentBranch,
@@ -55,18 +78,99 @@ import {
 } from "../scripts/switch-branch.js";
 import { unstageFiles } from "../scripts/unstage-files.js";
 
+/**
+ * Builds a simple-git mock for createCommit, amendCommit, and pushBranch. `raw()` dispatches
+ * on the git subcommand: `diff --name-only -z` returns NUL-separated paths (`--cached HEAD~1`
+ * returns the amended commit's paths), `log -1 --format=%B` returns the full message, and
+ * `commit` is recorded. Every call is recorded in `calls` for assertions.
+ */
+function makeRepoMock({
+  branch = "feature/test-branch",
+  staged = [],
+  unstaged = [],
+  amendFiles = [],
+  body = "",
+  subject = "",
+  hasParent = true,
+  behind = "0",
+} = {}) {
+  const calls = {
+    raw: [],
+    diff: [],
+    commit: [],
+    gitCommit: [],
+    push: [],
+    fetch: [],
+  };
+  const nul = (list) => list.map((f) => `${f}\0`).join("");
+  const git = {
+    branch: async () => ({ current: branch }),
+    getRemotes: async () => [
+      { name: "origin", refs: { push: "git@github.com:myuser/repo.git" } },
+    ],
+    log: async () => ({
+      latest: { message: subject || body.split("\n")[0], hash: "abc1234" },
+    }),
+    revparse: async (args) =>
+      args[0] === "HEAD" ? "fed4321\n" : process.cwd(),
+    fetch: async (...args) => {
+      calls.fetch.push(args);
+    },
+    commit: async (msg, paths, opts) => {
+      calls.gitCommit.push({ msg, paths, opts });
+      return { commit: "def5678", branch };
+    },
+    push: async (remote, ref, flags) => {
+      calls.push.push({ remote, ref, flags });
+      return { pushed: [] };
+    },
+    raw: async (args) => {
+      calls.raw.push(args);
+      if (args.includes("diff")) {
+        calls.diff.push(args);
+        if (args.includes("HEAD~1")) {
+          return nul(amendFiles);
+        }
+        return nul(args.includes("--cached") ? staged : unstaged);
+      }
+      if (args[0] === "log") {
+        return body;
+      }
+      if (args[0] === "rev-parse") {
+        return hasParent ? "abc0000\n" : "";
+      }
+      if (args.includes("ls-files")) {
+        return nul(amendFiles);
+      }
+      if (args[0] === "rev-list") {
+        return behind;
+      }
+      if (args[0] === "commit") {
+        calls.commit.push(args);
+      }
+      return "";
+    },
+  };
+  return { git, calls };
+}
+
+/** Speller and lint stubs that keep createCommit/amendCommit on the built-in checks. */
+const builtinChecks = {
+  checkSpellingFn: async () => ({ valid: true }),
+  lintCommitFn: null,
+};
+
 test("git skill - commit message validation", async (t) => {
   await t.test("rejects empty or missing commit messages", () => {
     const res1 = validateCommitMessage({ message: "", affectsProduct: true });
     assert.strictEqual(res1.valid, false);
-    assert.match(res1.reason, /Empty commit message|Missing commit message/);
+    assert.match(res1.reason, /Missing commit message/);
 
     const res2 = validateCommitMessage({
       message: "   ",
       affectsProduct: true,
     });
     assert.strictEqual(res2.valid, false);
-    assert.match(res2.reason, /Empty commit message|Missing commit message/);
   });
 
   await t.test("rejects non-conventional commit messages", () => {
@@ -75,67 +179,82 @@ test("git skill - commit message validation", async (t) => {
       affectsProduct: true,
     });
     assert.strictEqual(res.valid, false);
-    assert.match(
-      res.reason,
-      /Commit message does not start with the required prefix/,
-    );
+    assert.match(res.reason, /Conventional Commits format/);
   });
 
   await t.test("rejects subject lines longer than 70 characters", () => {
-    const longSubject = "fix: " + "a".repeat(70);
+    const longSubject = "fix: " + "a".repeat(68);
     const res = validateCommitMessage({
       message: longSubject,
       affectsProduct: true,
     });
     assert.strictEqual(res.valid, false);
-    assert.match(res.reason, /less than 70 characters/);
+    assert.match(res.reason, /exceeds 70 characters/);
+  });
+
+  await t.test("names the resolved product roots in boundary errors", () => {
+    const res = validateCommitMessage({
+      message: "feat: x",
+      affectsProduct: false,
+      productRoots: ["rancher/", "rancher2/", "main.go"],
+    });
+    assert.strictEqual(res.valid, false);
+    assert.match(
+      res.reason,
+      /outside product roots: 'rancher\/', 'rancher2\/', 'main\.go'/,
+    );
+    assert.doesNotMatch(res.reason, /internal/);
+    const generic = validateCommitMessage({
+      message: "feat: x",
+      affectsProduct: false,
+    });
+    assert.match(generic.reason, /outside the product roots/);
   });
 
   await t.test(
     "enforces product boundary rules for non-product changes",
     () => {
-      // Non-product changes (outside rancher2/) cannot use feat, refactor, or !
+      // Non-product changes (outside internal/) cannot use feat, refactor, or !
       const resFeat = validateCommitMessage({
         message: "feat: add new feature",
         affectsProduct: false,
       });
       assert.strictEqual(resFeat.valid, false);
-      assert.match(resFeat.reason, /cannot use a product prefix/);
+      assert.match(resFeat.reason, /Non-product change/);
 
       const resRefactor = validateCommitMessage({
         message: "refactor: clean docs",
         affectsProduct: false,
       });
       assert.strictEqual(resRefactor.valid, false);
-      assert.match(resRefactor.reason, /cannot use a product prefix/);
+      assert.match(resRefactor.reason, /Non-product change/);
 
       const resBreaking = validateCommitMessage({
-        message: "feat!: critical break",
+        message: "fix!: critical break",
         affectsProduct: false,
       });
       assert.strictEqual(resBreaking.valid, false);
-      assert.match(resBreaking.reason, /cannot use a product prefix/);
+      assert.match(resBreaking.reason, /Non-product change/);
 
-      // Non-product changes CANNOT use fix: because fix: is a product prefix
       const resFix = validateCommitMessage({
         message: "fix: address typo in docs",
         affectsProduct: false,
       });
       assert.strictEqual(resFix.valid, false);
-      assert.match(resFix.reason, /cannot use a product prefix/);
+      assert.match(resFix.reason, /Non-product change/);
 
-      // Non-product changes CAN use docs, ci, dev, env, test
+      // Non-product changes CAN use docs, ci, chore, test, dev, env
       const resDocs = validateCommitMessage({
-        message: "docs: address typo in readme",
+        message: "docs: address typo in docs",
         affectsProduct: false,
       });
       assert.strictEqual(resDocs.valid, true);
 
-      const resCi = validateCommitMessage({
-        message: "ci: update github action workflow",
+      const resChore = validateCommitMessage({
+        message: "chore: bump dependencies",
         affectsProduct: false,
       });
-      assert.strictEqual(resCi.valid, true);
+      assert.strictEqual(resChore.valid, true);
     },
   );
 
@@ -167,8 +286,11 @@ test("git skill - readIgnoredFile with line slicing", async (t) => {
   await t.test(
     "reads full file content when no lines are specified",
     async () => {
-      const content = await readIgnoredFile({ targetPath: "package.json" });
-      assert.match(content, /"devDependencies":/);
+      const content = await readIgnoredFile({
+        targetPath: ".gemini/package.json",
+      });
+      const parsed = JSON.parse(content);
+      assert.ok(parsed.name, ".gemini/package.json should have a name field");
     },
   );
 
@@ -176,7 +298,7 @@ test("git skill - readIgnoredFile with line slicing", async (t) => {
     "slices specific lines when startLine and endLine are provided",
     async () => {
       const content = await readIgnoredFile({
-        targetPath: "package.json",
+        targetPath: ".gemini/package.json",
         startLine: 1,
         endLine: 3,
       });
@@ -198,7 +320,7 @@ test("git skill - readIgnoredFile with line slicing", async (t) => {
   await t.test("throws when startLine is greater than endLine", async () => {
     await assert.rejects(async () => {
       await readIgnoredFile({
-        targetPath: "package.json",
+        targetPath: ".gemini/package.json",
         startLine: 10,
         endLine: 5,
       });
@@ -207,21 +329,21 @@ test("git skill - readIgnoredFile with line slicing", async (t) => {
 
   await t.test("throws when targetPath is a directory", async () => {
     await assert.rejects(async () => {
-      await readIgnoredFile({ targetPath: "rancher2" });
+      await readIgnoredFile({ targetPath: ".gemini" });
     }, /is a directory, not a file/);
   });
 
   await t.test("throws when startLine or endLine is NaN", async () => {
     await assert.rejects(async () => {
       await readIgnoredFile({
-        targetPath: "package.json",
+        targetPath: ".gemini/package.json",
         startLine: "invalid",
       });
     }, /Invalid startLine: 'invalid'/);
 
     await assert.rejects(async () => {
       await readIgnoredFile({
-        targetPath: "package.json",
+        targetPath: ".gemini/package.json",
         startLine: 1,
         endLine: "invalid",
       });
@@ -311,101 +433,468 @@ test("git skill - stageFiles unit tests", async (t) => {
     },
   );
 
-  await t.test("stages specified files when not blocked", async () => {
-    let capturedAdd = null;
-    const mockGit = {
-      revparse: async () => process.cwd(),
-      add: async (files) => {
-        capturedAdd = files;
+  /**
+   * Builds a simple-git mock whose raw() records `git add` invocations separately
+   * from other raw commands. Pass `onAdd` to throw on specific add calls.
+   */
+  function makeStageGit({
+    root = process.cwd(),
+    lsFiles = "",
+    onAdd,
+    indexed = [],
+  } = {}) {
+    const addCalls = [];
+    const rawCalls = [];
+    const lsCalls = [];
+    const indexCalls = [];
+    const nonLiteral = [];
+    const git = {
+      revparse: async () => root,
+      raw: async (rawArgs) => {
+        // Every path-taking call must use literal pathspecs; strip the flag so assertions stay readable.
+        const args =
+          rawArgs[0] === "--literal-pathspecs" ? rawArgs.slice(1) : rawArgs;
+        if (args === rawArgs && ["add", "ls-files", "rm"].includes(args[0])) {
+          nonLiteral.push(rawArgs);
+        }
+        // Per-path index lookup for paths missing on disk: `ls-files -z -- <path>`.
+        if (args[0] === "ls-files") {
+          indexCalls.push(args);
+          return indexed.includes(args[3]) ? `${args[3]}\0` : "";
+        }
+        if (args[0] === "add") {
+          addCalls.push(args);
+          if (onAdd) {
+            await onAdd(args, addCalls.length);
+          }
+          return "";
+        }
+        if (args.includes("ls-files")) {
+          lsCalls.push(args);
+          return lsFiles;
+        }
+        rawCalls.push(args);
+        return "";
       },
     };
+    return { git, addCalls, rawCalls, lsCalls, indexCalls, nonLiteral };
+  }
 
-    const staged = await stageFiles({ git: mockGit, files: ["package.json"] });
+  await t.test("stages specified files when not blocked", async () => {
+    const { git, addCalls } = makeStageGit();
+    const staged = await stageFiles({ git, files: ["package.json"] });
     assert.deepStrictEqual(staged, ["package.json"]);
-    assert.deepStrictEqual(capturedAdd, ["--", "package.json"]);
+    assert.deepStrictEqual(addCalls, [["add", "--", "package.json"]]);
   });
 
   await t.test(
-    "deduplicates explicit file arguments when all is false",
+    "passes -- before paths so dash-prefixed names are never parsed as git options",
     async () => {
-      let capturedAdd = null;
-      const mockGit = {
-        revparse: async () => process.cwd(),
-        add: async (files) => {
-          capturedAdd = files;
-        },
-      };
-
-      const staged = await stageFiles({
-        git: mockGit,
-        files: ["package.json", "package.json", "main.go", "package.json"],
-      });
-      assert.deepStrictEqual(staged, ["package.json", "main.go"]);
-      assert.deepStrictEqual(capturedAdd, ["--", "package.json", "main.go"]);
+      const { git, addCalls } = makeStageGit();
+      await stageFiles({ git, files: ["-A", "--force", "normal.txt"] });
+      assert.deepStrictEqual(addCalls, [
+        ["add", "--", "-A", "--force", "normal.txt"],
+      ]);
     },
   );
 
   await t.test(
     "stages all tracked modified files when all is true",
     async () => {
-      let capturedAdd = null;
-      const mockGit = {
-        revparse: async () => process.cwd(),
-        raw: async (args) => {
-          assert.deepStrictEqual(args, [
-            "-c",
-            "core.quotepath=false",
-            "ls-files",
-            "-m",
-            "-d",
-          ]);
-          return "package.json\n";
-        },
-        add: async (files) => {
-          capturedAdd = files;
-        },
-      };
-
-      const staged = await stageFiles({ git: mockGit, all: true });
+      const { git, addCalls, lsCalls } = makeStageGit({
+        lsFiles: "package.json\0",
+      });
+      const staged = await stageFiles({ git, all: true });
+      assert.deepStrictEqual(lsCalls, [
+        [
+          "-c",
+          "core.quotepath=false",
+          "ls-files",
+          "-z",
+          "-m",
+          "-d",
+          "--",
+          ":/",
+        ],
+      ]);
       assert.deepStrictEqual(staged, ["package.json"]);
-      assert.deepStrictEqual(capturedAdd, ["--", "package.json"]);
+      assert.deepStrictEqual(addCalls, [["add", "--", "package.json"]]);
     },
   );
 
   await t.test(
     "stages modified and untracked files when includeUntracked is true",
     async () => {
-      let capturedAdd = null;
-      const mockGit = {
-        revparse: async () => process.cwd(),
-        raw: async (args) => {
-          assert.deepStrictEqual(args, [
-            "-c",
-            "core.quotepath=false",
-            "ls-files",
-            "-m",
-            "-d",
-            "-o",
-            "--exclude-standard",
-          ]);
-          return "package.json\nnewfile.txt\n";
-        },
-        add: async (files) => {
-          capturedAdd = files;
-        },
-      };
-
+      const { git, addCalls, lsCalls } = makeStageGit({
+        lsFiles: "package.json\0newfile.txt\0",
+      });
       const staged = await stageFiles({
-        git: mockGit,
+        git,
         all: true,
         includeUntracked: true,
       });
-      assert.deepStrictEqual(staged, ["package.json", "newfile.txt"]);
-      assert.deepStrictEqual(capturedAdd, [
-        "--",
-        "package.json",
-        "newfile.txt",
+      assert.deepStrictEqual(lsCalls, [
+        [
+          "-c",
+          "core.quotepath=false",
+          "ls-files",
+          "-z",
+          "-m",
+          "-d",
+          "-o",
+          "--exclude-standard",
+          "--",
+          ":/",
+        ],
       ]);
+      assert.deepStrictEqual(staged, ["package.json", "newfile.txt"]);
+      assert.deepStrictEqual(addCalls, [
+        ["add", "--", "package.json", "newfile.txt"],
+      ]);
+    },
+  );
+
+  await t.test(
+    "recovers from git add failure by re-adding existing and removing missing files",
+    async () => {
+      const { git, addCalls, rawCalls } = makeStageGit({
+        indexed: ["deleted.txt"],
+        onAdd: (_args, n) => {
+          if (n === 1) {
+            throw new Error(
+              "fatal: pathspec 'deleted.txt' did not match any files",
+            );
+          }
+        },
+      });
+
+      // '.gemini/package.json' exists in process.cwd(), 'deleted.txt' does not
+      const staged = await stageFiles({
+        git,
+        files: [".gemini/package.json", "deleted.txt"],
+      });
+      assert.deepStrictEqual(staged, [".gemini/package.json", "deleted.txt"]);
+      assert.strictEqual(addCalls.length, 2);
+      assert.deepStrictEqual(addCalls[0], [
+        "add",
+        "--",
+        ".gemini/package.json",
+        "deleted.txt",
+      ]);
+      // The retry path must keep the `--` delimiter too.
+      assert.deepStrictEqual(addCalls[1], [
+        "add",
+        "--",
+        ".gemini/package.json",
+      ]);
+      // Deletions only touch the index, never the working tree.
+      assert.deepStrictEqual(rawCalls, [
+        ["rm", "--cached", "--ignore-unmatch", "-r", "-q", "--", "deleted.txt"],
+      ]);
+    },
+  );
+
+  await t.test(
+    "throws for a path that is neither on disk nor in the index, changing nothing",
+    async () => {
+      const { git, addCalls, rawCalls, indexCalls } = makeStageGit({
+        onAdd: (_args, n) => {
+          if (n === 1) {
+            throw new Error(
+              "fatal: pathspec 'typo.go' did not match any files",
+            );
+          }
+        },
+      });
+      await assert.rejects(
+        stageFiles({ git, files: [".gemini/package.json", "typo.go"] }),
+        /Path not found on disk or in the index: 'typo.go'/,
+      );
+      assert.strictEqual(addCalls.length, 1, "no retry once a path is unknown");
+      assert.deepStrictEqual(rawCalls, []);
+      assert.deepStrictEqual(indexCalls, [["ls-files", "-z", "--", "typo.go"]]);
+    },
+  );
+
+  await t.test(
+    "passes every staged, looked-up, and removed path as a literal pathspec",
+    async () => {
+      const { git, addCalls, rawCalls, indexCalls, nonLiteral } = makeStageGit({
+        indexed: ["gone*.go"],
+        onAdd: (_args, n) => {
+          if (n === 1) {
+            throw new Error(
+              "fatal: pathspec 'gone*.go' did not match any files",
+            );
+          }
+        },
+      });
+      await stageFiles({ git, files: [".gemini/package.json", "gone*.go"] });
+      assert.strictEqual(addCalls.length, 2);
+      assert.strictEqual(indexCalls.length, 1);
+      assert.strictEqual(rawCalls.length, 1);
+      assert.deepStrictEqual(nonLiteral, []);
+    },
+  );
+
+  await t.test(
+    "stages the deletion of a tracked whitespace-only path",
+    async () => {
+      const { git, rawCalls } = makeStageGit({
+        indexed: [" "],
+        onAdd: (_args, n) => {
+          if (n === 1) {
+            throw new Error("fatal: pathspec ' ' did not match any files");
+          }
+        },
+      });
+      await stageFiles({ git, files: [".gemini/package.json", " "] });
+      assert.deepStrictEqual(rawCalls, [
+        ["rm", "--cached", "--ignore-unmatch", "-r", "-q", "--", " "],
+      ]);
+    },
+  );
+
+  await t.test(
+    "stages each explicit path once when it is given more than once",
+    async () => {
+      const { git, addCalls } = makeStageGit();
+      const staged = await stageFiles({
+        git,
+        files: ["a.txt", "b.txt", "a.txt"],
+      });
+      assert.deepStrictEqual(staged, ["a.txt", "b.txt"]);
+      assert.deepStrictEqual(addCalls, [["add", "--", "a.txt", "b.txt"]]);
+    },
+  );
+
+  await t.test(
+    "stages large changesets in bounded chunks, each with the -- separator",
+    async () => {
+      const files = Array.from({ length: 250 }, (_, i) => `file-${i}.txt`);
+      const { git, addCalls } = makeStageGit({ lsFiles: files.join("\0") });
+      const staged = await stageFiles({
+        git,
+        all: true,
+        includeUntracked: true,
+      });
+      assert.strictEqual(STAGE_CHUNK_SIZE, 100);
+      assert.deepStrictEqual(staged, files);
+      assert.strictEqual(addCalls.length, 3);
+      assert.deepStrictEqual(
+        addCalls.map((c) => c.length - 2),
+        [100, 100, 50],
+      );
+      for (const call of addCalls) {
+        assert.deepStrictEqual(call.slice(0, 2), ["add", "--"]);
+      }
+      assert.deepStrictEqual(
+        addCalls.flatMap((c) => c.slice(2)),
+        files,
+      );
+    },
+  );
+
+  await t.test(
+    "chunkPaths bounds chunks by argv bytes as well as count",
+    () => {
+      assert.strictEqual(STAGE_CHUNK_MAX_BYTES, 64 * 1024);
+      // 50 paths of 2000 bytes each: well under the count limit but ~100 KiB of argv.
+      const longPaths = Array.from(
+        { length: 50 },
+        (_, i) => `${"d/".repeat(995)}f${String(i).padStart(2, "0")}`,
+      );
+      const chunks = chunkPaths(longPaths);
+      assert.ok(chunks.length > 1, "long paths must be split by byte budget");
+      for (const chunk of chunks) {
+        const bytes = chunk.reduce(
+          (sum, p) => sum + Buffer.byteLength(p) + 1 + 8,
+          0,
+        );
+        assert.ok(bytes <= STAGE_CHUNK_MAX_BYTES, `chunk uses ${bytes} bytes`);
+      }
+      assert.deepStrictEqual(chunks.flat(), longPaths);
+    },
+  );
+
+  await t.test(
+    "chunkPaths gives an oversized path its own chunk and handles empty input",
+    () => {
+      assert.deepStrictEqual(chunkPaths([]), []);
+      assert.deepStrictEqual(
+        chunkPaths(["a", "bbbbbbbb", "c"], { maxBytes: 12 }),
+        [["a"], ["bbbbbbbb"], ["c"]],
+      );
+      assert.deepStrictEqual(chunkPaths(["a", "b", "c"], { maxCount: 2 }), [
+        ["a", "b"],
+        ["c"],
+      ]);
+    },
+  );
+
+  await t.test(
+    "applies the missing-path fallback only to the chunk that failed",
+    async () => {
+      const files = Array.from({ length: 150 }, (_, i) => `gone-${i}.txt`);
+      const { git, addCalls, rawCalls } = makeStageGit({
+        indexed: files,
+        onAdd: (_args, n) => {
+          if (n === 2) {
+            throw new Error(
+              "fatal: pathspec 'gone-120.txt' did not match any files",
+            );
+          }
+        },
+      });
+      await stageFiles({ git, files });
+      // chunk 1 (100 paths) succeeds; chunk 2 (50 paths) fails and none exist, so only rm runs for it.
+      assert.strictEqual(addCalls.length, 2);
+      assert.strictEqual(addCalls[0].length - 2, 100);
+      assert.strictEqual(addCalls[1].length - 2, 50);
+      assert.strictEqual(rawCalls.length, 1);
+      assert.deepStrictEqual(rawCalls[0].slice(0, 6), [
+        "rm",
+        "--cached",
+        "--ignore-unmatch",
+        "-r",
+        "-q",
+        "--",
+      ]);
+      assert.deepStrictEqual(
+        rawCalls[0].slice(6).sort(),
+        files.slice(100).sort(),
+      );
+    },
+  );
+
+  await t.test(
+    "recovers from git add failure by preserving broken symlinks as existing files",
+    async () => {
+      const tmpDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), "git-symlink-test-"),
+      );
+      const brokenLinkPath = path.join(tmpDir, "broken-link.txt");
+      try {
+        await fs.symlink(
+          path.join(tmpDir, "nonexistent-target.txt"),
+          brokenLinkPath,
+        );
+
+        const { git, addCalls, rawCalls } = makeStageGit({
+          root: tmpDir,
+          indexed: ["missing.txt"],
+          onAdd: (_args, n) => {
+            if (n === 1) {
+              throw new Error(
+                "fatal: pathspec 'missing.txt' did not match any files",
+              );
+            }
+          },
+        });
+
+        const staged = await stageFiles({
+          git,
+          files: ["broken-link.txt", "missing.txt"],
+        });
+        assert.deepStrictEqual(staged, ["broken-link.txt", "missing.txt"]);
+        assert.strictEqual(addCalls.length, 2);
+        assert.deepStrictEqual(addCalls[1], ["add", "--", "broken-link.txt"]);
+        assert.deepStrictEqual(rawCalls, [
+          [
+            "rm",
+            "--cached",
+            "--ignore-unmatch",
+            "-r",
+            "-q",
+            "--",
+            "missing.txt",
+          ],
+        ]);
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test("rethrows unrelated git add errors", async () => {
+    const { git } = makeStageGit({
+      onAdd: () => {
+        throw new Error("fatal: permission denied");
+      },
+    });
+
+    await assert.rejects(async () => {
+      await stageFiles({ git, files: ["package.json"] });
+    }, /fatal: permission denied/);
+  });
+
+  await t.test(
+    "rethrows non-ENOENT lstat errors during recovery path",
+    async () => {
+      const { git } = makeStageGit({
+        onAdd: (_args, n) => {
+          if (n === 1) {
+            throw new Error(
+              "fatal: pathspec 'inaccessible.txt' did not match any files",
+            );
+          }
+        },
+      });
+
+      const origLstat = fs.lstat;
+      try {
+        fs.lstat = async () => {
+          const err = new Error("permission denied");
+          err.code = "EACCES";
+          throw err;
+        };
+
+        await assert.rejects(
+          async () => {
+            await stageFiles({ git, files: ["inaccessible.txt"] });
+          },
+          (err) => err.code === "EACCES",
+        );
+      } finally {
+        fs.lstat = origLstat;
+      }
+    },
+  );
+
+  await t.test(
+    "parseStageFilesArgs treats everything after -- as a path",
+    () => {
+      assert.deepStrictEqual(parseStageFilesArgs(["a.txt", "b.txt"]), {
+        all: false,
+        includeUntracked: false,
+        files: ["a.txt", "b.txt"],
+      });
+      assert.deepStrictEqual(parseStageFilesArgs(["--all"]), {
+        all: true,
+        includeUntracked: false,
+        files: [],
+      });
+      assert.deepStrictEqual(parseStageFilesArgs(["-A", "-u"]), {
+        all: true,
+        includeUntracked: true,
+        files: [],
+      });
+      assert.deepStrictEqual(
+        parseStageFilesArgs(["--", "-A", "--include-untracked", "-weird.txt"]),
+        {
+          all: false,
+          includeUntracked: false,
+          files: ["-A", "--include-untracked", "-weird.txt"],
+        },
+      );
+      assert.deepStrictEqual(
+        parseStageFilesArgs(["-u", "x.txt", "--", "-y.txt"]),
+        {
+          all: false,
+          includeUntracked: true,
+          files: ["x.txt", "-y.txt"],
+        },
+      );
     },
   );
 });
@@ -567,7 +1056,7 @@ test("git skill - commit.js spell checking and validateCommit", async (t) => {
   );
 
   await t.test(
-    "validateCommit allows standard merge commits without spell check",
+    "validateCommit allows standard merge commits without spell check when isMerge is true",
     async () => {
       let spellerCalled = false;
       const mockSpeller = async () => {
@@ -577,8 +1066,9 @@ test("git skill - commit.js spell checking and validateCommit", async (t) => {
 
       const res = await validateCommit({
         message:
-          "Merge branch 'main' of github.com:rancher/terraform-provider-rancher2",
+          "Merge branch 'main' of github.com:rancher/terraform-provider-file",
         affectsProduct: true,
+        isMerge: true,
         checkSpellingFn: mockSpeller,
       });
       assert.strictEqual(res.valid, true);
@@ -1486,10 +1976,10 @@ test("git skill - getFilesChanged unit tests", async (t) => {
       branchLocal: async () => ({ all: ["main"] }),
       raw: async (args) => {
         if (args.includes("status")) {
-          return " M rancher2/provider.go\n";
+          return " M internal/provider.go\n";
         }
         if (args.includes("diff")) {
-          return "M\trancher2/provider.go\n";
+          return "M\tinternal/provider.go\n";
         }
         return "";
       },
@@ -1497,8 +1987,8 @@ test("git skill - getFilesChanged unit tests", async (t) => {
 
     const result = await getFilesChanged({ git: mockGit });
     assert.strictEqual(result.baseBranch, "main");
-    assert.strictEqual(result.statusText, " M rancher2/provider.go\n");
-    assert.strictEqual(result.branchDiffText, "M\trancher2/provider.go\n");
+    assert.strictEqual(result.statusText, " M internal/provider.go\n");
+    assert.strictEqual(result.branchDiffText, "M\tinternal/provider.go\n");
   });
 
   await t.test("supports explicit baseBranch and remote fallback", async () => {
@@ -1859,189 +2349,142 @@ test("git skill - createCommit unit tests", async (t) => {
   });
 
   await t.test("throws when staging area is empty", async () => {
-    const mockGit = {
-      branch: async () => ({ current: "feature/test-branch" }),
-      diffSummary: async (args) => {
-        if (args && args.includes("--cached")) {
-          return { files: [] };
-        }
-        return { files: [{ file: "modified.js" }] };
-      },
-    };
-
-    await assert.rejects(async () => {
-      await createCommit({ git: mockGit, message: "fix: test message" });
-    }, /No staged changes found/);
+    const { git } = makeRepoMock({ staged: [], unstaged: ["modified.js"] });
+    await assert.rejects(
+      createCommit({ git, message: "fix: test message" }),
+      /No staged changes found/,
+    );
   });
 
   await t.test(
-    "creates signed commit when staged changes exist and validation passes",
+    "signs off and signs the commit by default when validation passes",
     async () => {
-      let capturedCommit = null;
-      const mockGit = {
-        branch: async () => ({ current: "feature/test-branch" }),
-        diffSummary: async (args) => {
-          if (args && args.includes("--cached")) {
-            return { files: [{ file: "internal/provider.go" }] };
-          }
-          return { files: [] };
-        },
-        commit: async (msg, paths, opts) => {
-          capturedCommit = { msg, paths, opts };
-          return { commit: "abc1234", branch: "feature/test-branch" };
-        },
-      };
-
-      const mockSpeller = async () => ({ valid: true });
+      const { git, calls } = makeRepoMock({ staged: ["internal/provider.go"] });
       const result = await createCommit({
-        git: mockGit,
+        git,
         message: "feat: add support for new option",
-        checkSpellingFn: mockSpeller,
+        ...builtinChecks,
       });
 
-      assert.strictEqual(result.commit, "abc1234");
+      assert.strictEqual(result.commit, "def5678");
       assert.strictEqual(result.branch, "feature/test-branch");
       assert.strictEqual(
-        capturedCommit.msg,
+        calls.gitCommit[0].msg,
         "feat: add support for new option",
       );
-      assert.deepStrictEqual(capturedCommit.opts, { "-s": null, "-S": null });
+      assert.deepStrictEqual(calls.gitCommit[0].opts, {
+        "-s": null,
+        "-S": null,
+      });
+      // Staged paths come from a NUL-delimited diff without rename detection.
+      assert.deepStrictEqual(calls.diff[0], [
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--cached",
+      ]);
+    },
+  );
+
+  await t.test(
+    "passes --no-gpg-sign explicitly when gpgSign is false",
+    async () => {
+      const { git, calls } = makeRepoMock({ staged: ["docs/README.md"] });
+      await createCommit({
+        git,
+        message: "docs: update readme",
+        gpgSign: false,
+        ...builtinChecks,
+      });
+      assert.deepStrictEqual(calls.gitCommit[0].opts, {
+        "-s": null,
+        "--no-gpg-sign": null,
+      });
     },
   );
 
   await t.test(
     "rejects feat commit when staged file contains internal/ but does not start with internal/",
     async () => {
-      const mockGit = {
-        branch: async () => ({ current: "feature/test-branch" }),
-        diffSummary: async (args) => {
-          if (args && args.includes("--cached")) {
-            return { files: [{ file: "docs/internal/example.md" }] };
-          }
-          return { files: [] };
-        },
-      };
-
-      const mockSpeller = async () => ({ valid: true });
-      await assert.rejects(async () => {
-        await createCommit({
-          git: mockGit,
+      const { git } = makeRepoMock({ staged: ["docs/internal/example.md"] });
+      await assert.rejects(
+        createCommit({
+          git,
           message: "feat: add support for new option",
-          checkSpellingFn: mockSpeller,
-        });
-      }, /cannot use a product prefix/);
-    },
-  );
-});
-
-test("git skill - resolveGlobalGitConfig and createGitClient hermeticity", async (t) => {
-  await t.test(
-    "resolveGlobalGitConfig respects explicit non-devnull GIT_CONFIG_GLOBAL",
-    () => {
-      const res = resolveGlobalGitConfig({
-        env: { GIT_CONFIG_GLOBAL: "/custom/isolated/.gitconfig" },
-      });
-      assert.strictEqual(res, "/custom/isolated/.gitconfig");
-    },
-  );
-
-  await t.test(
-    "resolveGlobalGitConfig falls back to userConfigPath when GIT_CONFIG_GLOBAL is /dev/null",
-    () => {
-      const mockFs = {
-        existsSync: (p) => p === "/mock/home/.gitconfig",
-      };
-      const res = resolveGlobalGitConfig({
-        userConfigPath: "/mock/home/.gitconfig",
-        fsModule: mockFs,
-        env: { GIT_CONFIG_GLOBAL: "/dev/null" },
-      });
-      assert.strictEqual(res, "/mock/home/.gitconfig");
-    },
-  );
-
-  await t.test("resolveGlobalGitConfig returns path when exists", () => {
-    const mockFs = {
-      existsSync: (p) => p === "/mock/home/.gitconfig",
-    };
-    const res = resolveGlobalGitConfig({
-      userConfigPath: "/mock/home/.gitconfig",
-      fsModule: mockFs,
-    });
-    assert.strictEqual(res, "/mock/home/.gitconfig");
-  });
-
-  await t.test(
-    "resolveGlobalGitConfig returns null when file does not exist",
-    () => {
-      const mockFs = {
-        existsSync: () => false,
-      };
-      const res = resolveGlobalGitConfig({
-        userConfigPath: "/mock/home/.gitconfig",
-        fsModule: mockFs,
-      });
-      assert.strictEqual(res, null);
-    },
-  );
-
-  await t.test(
-    "createCommit uses mock git and does not call resolveGlobalGitConfig",
-    async () => {
-      let resolverCalled = false;
-      const mockResolver = () => {
-        resolverCalled = true;
-        return "/mock/home/.gitconfig";
-      };
-      const mockGit = {
-        branch: async () => ({ current: "feature/test-branch" }),
-        diffSummary: async (args) => {
-          if (args && args.includes("--cached")) {
-            return { files: [{ file: "rancher2/provider.go" }] };
-          }
-          return { files: [] };
-        },
-        commit: async () => ({
-          commit: "abc1234",
-          branch: "feature/test-branch",
+          ...builtinChecks,
         }),
-      };
+        /Non-product change/,
+      );
+    },
+  );
 
-      const result = await createCommit({
-        git: mockGit,
-        message: "fix: resolve issue",
+  await t.test(
+    "test files under a product root do not make the commit a product change",
+    async () => {
+      const { git } = makeRepoMock({
+        staged: ["internal/provider/resource_test.go"],
+      });
+      await assert.rejects(
+        createCommit({ git, message: "feat: add tests", ...builtinChecks }),
+        /Non-product change/,
+      );
+      const ok = makeRepoMock({
+        staged: ["internal/provider/resource_test.go"],
+      });
+      await createCommit({
+        git: ok.git,
+        message: "test: add tests",
+        ...builtinChecks,
+      });
+    },
+  );
+
+  await t.test(
+    "hands the staged files and product impact to make lint-commit",
+    async () => {
+      const { git, calls } = makeRepoMock({
+        staged: ["internal/provider.go", "docs/a b.md"],
+      });
+      const lintCalls = [];
+      await createCommit({
+        git,
+        message: "feat: add an option",
         checkSpellingFn: async () => ({ valid: true }),
-        resolveGlobalConfigFn: mockResolver,
+        lintCommitFn: async (args) => {
+          lintCalls.push(args);
+          return { status: "valid" };
+        },
       });
-
-      assert.strictEqual(result.commit, "abc1234");
-      assert.strictEqual(resolverCalled, false);
+      assert.strictEqual(lintCalls.length, 1);
+      assert.deepStrictEqual(lintCalls[0].files, [
+        "internal/provider.go",
+        "docs/a b.md",
+      ]);
+      assert.strictEqual(lintCalls[0].affectsProduct, true);
+      assert.strictEqual(calls.gitCommit.length, 1);
     },
   );
 
   await t.test(
-    "createGitClient attaches GIT_CONFIG_GLOBAL to simpleGit env when provided",
-    () => {
-      const gitClient = createGitClient({
-        globalConfigPath: "/mock/custom/.gitconfig",
-      });
-      assert.strictEqual(
-        gitClient._executor?.env?.GIT_CONFIG_GLOBAL,
-        "/mock/custom/.gitconfig",
+    "refuses the commit when make lint-commit rejects the message",
+    async () => {
+      const { git, calls } = makeRepoMock({ staged: ["docs/README.md"] });
+      await assert.rejects(
+        createCommit({
+          git,
+          message: "docs: update",
+          lintCommitFn: async () => ({
+            status: "invalid",
+            reason: "subject is not allowed here",
+          }),
+        }),
+        /subject is not allowed here/,
       );
-    },
-  );
-
-  await t.test(
-    "createGitClient does not set GIT_CONFIG_GLOBAL when path is null",
-    () => {
-      const gitClient = createGitClient({
-        globalConfigPath: null,
-      });
-      assert.strictEqual(
-        gitClient._executor?.env?.GIT_CONFIG_GLOBAL,
-        undefined,
-      );
+      assert.strictEqual(calls.gitCommit.length, 0);
     },
   );
 });
@@ -2058,13 +2501,9 @@ test("git skill - getProductRoots and fileAffectsProduct", async (t) => {
   await t.test(
     "fileAffectsProduct matches standard and custom roots correctly",
     () => {
-      assert.strictEqual(fileAffectsProduct("rancher2/provider.go"), true);
       assert.strictEqual(fileAffectsProduct("internal/provider.go"), true);
-      assert.strictEqual(
-        fileAffectsProduct("rancher2/provider_test.go"),
-        false,
-      );
       assert.strictEqual(fileAffectsProduct("docs/README.md"), false);
+      assert.strictEqual(fileAffectsProduct("src/index.ts", ["src/"]), true);
       assert.strictEqual(
         fileAffectsProduct("custom/app.py", ["custom/"]),
         true,
@@ -2077,50 +2516,94 @@ test("git skill - getProductRoots and fileAffectsProduct", async (t) => {
   );
 
   await t.test(
-    "validateCommitMessage uses shared productRoots and agrees with fileAffectsProduct",
-    () => {
-      const resCustomFeat = validateCommitMessage({
-        message: "feat: add feature",
-        changedFiles: ["custom/module.go"],
-        productRoots: ["custom/"],
-      });
-      assert.strictEqual(resCustomFeat.valid, true);
+    "resolveProductRoots prefers settings, then detection, then defaults",
+    async () => {
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "product-roots-"));
+      try {
+        // Empty repo -> defaults.
+        assert.deepStrictEqual(resolveProductRoots(tmp), {
+          roots: DEFAULT_PRODUCT_ROOTS,
+          source: "default",
+          testFileSuffixes: ["_test.go"],
+        });
 
-      const resCustomDocs = validateCommitMessage({
-        message: "docs: update docs",
-        changedFiles: ["custom/module.go"],
-        productRoots: ["custom/"],
-      });
-      assert.strictEqual(resCustomDocs.valid, false);
-      assert.match(resCustomDocs.reason, /does not indicate a product change/);
-    },
-  );
+        // rancher2-like layout: Go code in rancher2/, plus non-product dirs that also contain Go.
+        await fs.mkdir(path.join(tmp, "rancher2", "nested"), {
+          recursive: true,
+        });
+        await fs.writeFile(
+          path.join(tmp, "rancher2", "nested", "resource.go"),
+          "package rancher2\n",
+        );
+        await fs.mkdir(path.join(tmp, "examples"), { recursive: true });
+        await fs.writeFile(
+          path.join(tmp, "examples", "main.go"),
+          "package main\n",
+        );
+        await fs.mkdir(path.join(tmp, "docs"), { recursive: true });
+        await fs.writeFile(path.join(tmp, "docs", "index.md"), "# docs\n");
+        await fs.mkdir(path.join(tmp, ".hidden"), { recursive: true });
+        await fs.writeFile(path.join(tmp, ".hidden", "x.go"), "package x\n");
+        assert.deepStrictEqual(detectProductRoots(tmp), ["rancher2/"]);
+        assert.deepStrictEqual(resolveProductRoots(tmp), {
+          roots: ["rancher2/"],
+          source: "detected",
+          testFileSuffixes: ["_test.go"],
+        });
+        assert.deepStrictEqual(await getProductRoots(tmp), ["rancher2/"]);
 
-  await t.test(
-    "validateCommitMessage preserves product-directory test file boundaries and enforces test: prefix",
-    () => {
-      // Editing product directory test files requires test: prefix
-      const resTest = validateCommitMessage({
-        message: "test: update unit test for cluster",
-        changedFiles: ["rancher2/resource_cluster_test.go"],
-      });
-      assert.strictEqual(resTest.valid, true);
+        // Root-level Go sources (e.g. a provider main.go) are product files matched exactly.
+        await fs.writeFile(path.join(tmp, "main.go"), "package main\n");
+        assert.deepStrictEqual(detectProductRoots(tmp), [
+          "main.go",
+          "rancher2/",
+        ]);
+        assert.strictEqual(
+          fileAffectsProduct("main.go", detectProductRoots(tmp)),
+          true,
+        );
+        assert.strictEqual(
+          fileAffectsProduct("./main.go", detectProductRoots(tmp)),
+          true,
+        );
+        assert.strictEqual(
+          fileAffectsProduct("main.go.bak", detectProductRoots(tmp)),
+          false,
+        );
+        assert.strictEqual(
+          fileAffectsProduct("examples/main.go", detectProductRoots(tmp)),
+          false,
+        );
+        await fs.rm(path.join(tmp, "main.go"));
 
-      // docs: or ci: on product directory test file is rejected
-      const resDocs = validateCommitMessage({
-        message: "docs: update docstrings",
-        changedFiles: ["rancher2/resource_cluster_test.go"],
-      });
-      assert.strictEqual(resDocs.valid, false);
-      assert.match(resDocs.reason, /does not indicate a product change/);
+        // Configured project.productPaths wins over detection.
+        await fs.mkdir(path.join(tmp, ".gemini"), { recursive: true });
+        const configured = ["rancher/", "rancher2/", "internal/"];
+        await fs.writeFile(
+          path.join(tmp, ".gemini", "settings.json"),
+          JSON.stringify({ project: { productPaths: configured } }),
+        );
+        assert.deepStrictEqual(readConfiguredProductRoots(tmp), configured);
+        assert.deepStrictEqual(resolveProductRoots(tmp), {
+          roots: configured,
+          source: "settings",
+          testFileSuffixes: ["_test.go"],
+        });
+        assert.strictEqual(
+          fileAffectsProduct("rancher/client.go", await getProductRoots(tmp)),
+          true,
+        );
 
-      // fix: or feat: on product directory test file without product code is rejected
-      const resFix = validateCommitMessage({
-        message: "fix: update cluster test",
-        changedFiles: ["rancher2/resource_cluster_test.go"],
-      });
-      assert.strictEqual(resFix.valid, false);
-      assert.match(resFix.reason, /cannot use a product prefix/);
+        // Invalid settings values are ignored in favour of detection.
+        await fs.writeFile(
+          path.join(tmp, ".gemini", "settings.json"),
+          JSON.stringify({ project: { productPaths: [] } }),
+        );
+        assert.strictEqual(readConfiguredProductRoots(tmp), null);
+        assert.strictEqual(resolveProductRoots(tmp).source, "detected");
+      } finally {
+        await fs.rm(tmp, { recursive: true, force: true });
+      }
     },
   );
 
@@ -2131,4 +2614,1095 @@ test("git skill - getProductRoots and fileAffectsProduct", async (t) => {
       assert.strictEqual(res.valid, true);
     },
   );
+});
+
+test("git skill - parsePushArgs unit tests", async (t) => {
+  await t.test(
+    "defaults to remote origin, empty branch, and false flags",
+    () => {
+      const parsed = parsePushArgs([]);
+      assert.deepStrictEqual(parsed, {
+        remote: "origin",
+        branch: "",
+        force: false,
+        setUpstream: false,
+        dryRun: false,
+        help: false,
+      });
+    },
+  );
+
+  await t.test("parses help flags", () => {
+    assert.strictEqual(parsePushArgs(["-h"]).help, true);
+    assert.strictEqual(parsePushArgs(["--help"]).help, true);
+  });
+
+  await t.test("parses -f, --force, and --force-with-lease flags", () => {
+    assert.strictEqual(parsePushArgs(["-f"]).force, true);
+    assert.strictEqual(parsePushArgs(["--force"]).force, true);
+    assert.strictEqual(parsePushArgs(["--force-with-lease"]).force, true);
+  });
+
+  await t.test("parses -u and --set-upstream flags", () => {
+    assert.strictEqual(parsePushArgs(["-u"]).setUpstream, true);
+    assert.strictEqual(parsePushArgs(["--set-upstream"]).setUpstream, true);
+  });
+
+  await t.test("parses -n and --dry-run flags", () => {
+    assert.strictEqual(parsePushArgs(["-n"]).dryRun, true);
+    assert.strictEqual(parsePushArgs(["--dry-run"]).dryRun, true);
+  });
+
+  await t.test("parses -r and --remote flags with space or equals", () => {
+    assert.strictEqual(parsePushArgs(["-r", "my-fork"]).remote, "my-fork");
+    assert.strictEqual(
+      parsePushArgs(["--remote", "my-fork"]).remote,
+      "my-fork",
+    );
+    assert.strictEqual(parsePushArgs(["-r=my-fork"]).remote, "my-fork");
+    assert.strictEqual(parsePushArgs(["--remote=my-fork"]).remote, "my-fork");
+  });
+
+  await t.test("parses -b and --branch flags with space or equals", () => {
+    assert.strictEqual(
+      parsePushArgs(["-b", "feature/test"]).branch,
+      "feature/test",
+    );
+    assert.strictEqual(
+      parsePushArgs(["--branch", "feature/test"]).branch,
+      "feature/test",
+    );
+    assert.strictEqual(
+      parsePushArgs(["-b=feature/test"]).branch,
+      "feature/test",
+    );
+    assert.strictEqual(
+      parsePushArgs(["--branch=feature/test"]).branch,
+      "feature/test",
+    );
+  });
+
+  await t.test(
+    "parses positional arguments for branch or remote + branch",
+    () => {
+      const single = parsePushArgs(["feature/branch-name"]);
+      assert.strictEqual(single.remote, "origin");
+      assert.strictEqual(single.branch, "feature/branch-name");
+
+      const two = parsePushArgs(["my-remote", "feature/branch-name"]);
+      assert.strictEqual(two.remote, "my-remote");
+      assert.strictEqual(two.branch, "feature/branch-name");
+    },
+  );
+  await t.test(
+    "reports a missing -r/-b value instead of falling back to the defaults",
+    () => {
+      assert.strictEqual(
+        parsePushArgs(["-b"]).error,
+        "Option '-b' requires a value.",
+      );
+      assert.strictEqual(
+        parsePushArgs(["--branch", "-f"]).error,
+        "Option '--branch' requires a value.",
+      );
+      assert.strictEqual(
+        parsePushArgs(["--branch="]).error,
+        "Option '--branch' requires a value.",
+      );
+      assert.strictEqual(
+        parsePushArgs(["-r="]).error,
+        "Option '-r' requires a value.",
+      );
+      assert.strictEqual(parsePushArgs(["-r", "fork"]).error, undefined);
+      assert.strictEqual(
+        parseAmendArgs(["-p", "-b"]).error,
+        "Option '-b' requires a value.",
+      );
+      assert.strictEqual(
+        parseAmendArgs(["--remote="]).error,
+        "Option '--remote' requires a value.",
+      );
+      assert.strictEqual(parseAmendArgs(["-p", "-r", "fork"]).error, undefined);
+    },
+  );
+
+  await t.test("rejects an empty --base= in the branch diff scripts", () => {
+    assert.throws(
+      () => parseBranchChangesArgs(["--base="]),
+      /Flag '--base' requires a value\./,
+    );
+    assert.throws(
+      () => parseFilesChangedArgs(["-b="]),
+      /Flag '-b' requires a value\./,
+    );
+  });
+});
+
+test("git skill - validatePushTarget guardrails", async (t) => {
+  await t.test(
+    "exports PROTECTED_BRANCHES and CANONICAL_UPSTREAM_PATTERNS correctly",
+    () => {
+      assert.ok(PROTECTED_BRANCHES.includes("main"));
+      assert.ok(PROTECTED_BRANCHES.includes("master"));
+      assert.ok(
+        CANONICAL_UPSTREAM_PATTERNS.some((p) =>
+          p.test("github.com/rancher/repo"),
+        ),
+      );
+    },
+  );
+
+  await t.test("throws when branch is empty or HEAD", () => {
+    assert.throws(() => {
+      validatePushTarget({ remote: "origin", branch: "" });
+    }, /Cannot push on a detached HEAD/);
+
+    assert.throws(() => {
+      validatePushTarget({ remote: "origin", branch: "HEAD" });
+    }, /Cannot push on a detached HEAD/);
+  });
+
+  await t.test("throws when branch is protected main or master", () => {
+    assert.throws(() => {
+      validatePushTarget({ remote: "origin", branch: "main" });
+    }, /Pushing directly to protected branch 'main' is strictly prohibited/);
+
+    assert.throws(() => {
+      validatePushTarget({ remote: "origin", branch: "master" });
+    }, /Pushing directly to protected branch 'master' is strictly prohibited/);
+
+    assert.throws(() => {
+      validatePushTarget({ remote: "origin", branch: "MAIN" });
+    }, /Pushing directly to protected branch 'MAIN' is strictly prohibited/);
+  });
+
+  await t.test("throws when remote is not origin", () => {
+    assert.throws(() => {
+      validatePushTarget({ remote: "upstream", branch: "feature/safe-branch" });
+    }, /Pushing directly to remote 'upstream' is strictly prohibited/);
+
+    assert.throws(() => {
+      validatePushTarget({ remote: "backup", branch: "feature/safe-branch" });
+    }, /Pushing directly to remote 'backup' is strictly prohibited/);
+  });
+
+  await t.test(
+    "throws when remote URL points to canonical upstream organization",
+    () => {
+      const canonicalRemotes = [
+        {
+          name: "origin",
+          refs: {
+            push: "git@github.com:rancher/terraform-provider-file.git",
+            fetch: "git@github.com:rancher/terraform-provider-file.git",
+          },
+        },
+      ];
+
+      assert.throws(() => {
+        validatePushTarget({
+          remote: "origin",
+          branch: "feature/safe-branch",
+          remotesList: canonicalRemotes,
+        });
+      }, /Pushing to canonical upstream repository URL/);
+
+      const sandboxRemotes = [
+        {
+          name: "origin",
+          refs: {
+            push: "https://github.com/rancher-sandbox/test-repo.git",
+          },
+        },
+      ];
+
+      assert.throws(() => {
+        validatePushTarget({
+          remote: "origin",
+          branch: "feature/safe-branch",
+          remotesList: sandboxRemotes,
+        });
+      }, /Pushing to canonical upstream repository URL/);
+    },
+  );
+
+  await t.test("allows valid fork remote and feature branch", () => {
+    const forkRemotes = [
+      {
+        name: "origin",
+        refs: {
+          push: "git@github.com:matttrach/terraform-provider-file.git",
+          fetch: "git@github.com:matttrach/terraform-provider-file.git",
+        },
+      },
+    ];
+
+    assert.doesNotThrow(() => {
+      validatePushTarget({
+        remote: "origin",
+        branch: "feature/safe-branch",
+        remotesList: forkRemotes,
+      });
+    });
+  });
+
+  await t.test("allows valid fork remote with dots in repository name", () => {
+    const dotRemotes = [
+      {
+        name: "origin",
+        refs: { push: "git@github.com:alice/provider.v2.git" },
+      },
+    ];
+
+    assert.doesNotThrow(() => {
+      validatePushTarget({
+        remote: "origin",
+        branch: "feature/safe-branch",
+        remotesList: dotRemotes,
+      });
+    });
+  });
+});
+
+test("git skill - checkBranchAncestry unit tests", async (t) => {
+  await t.test(
+    "returns isBehind false when remote branch does not exist on remote (fetch fails)",
+    async () => {
+      const mockGit = {
+        fetch: async () => {
+          throw new Error("fatal: couldn't find remote ref feature/new-branch");
+        },
+      };
+
+      const res = await checkBranchAncestry({
+        git: mockGit,
+        remote: "origin",
+        branch: "feature/new-branch",
+      });
+
+      assert.deepStrictEqual(res, { isBehind: false, behindCount: 0 });
+    },
+  );
+
+  await t.test(
+    "throws and fails closed when fetch fails due to network or auth error",
+    async () => {
+      const mockGit = {
+        fetch: async () => {
+          throw new Error("fatal: Could not resolve host: github.com");
+        },
+      };
+
+      await assert.rejects(async () => {
+        await checkBranchAncestry({
+          git: mockGit,
+          remote: "origin",
+          branch: "feature/network-fail",
+        });
+      }, /Failed to verify branch ancestry against remote 'origin\/feature\/network-fail'/);
+    },
+  );
+
+  await t.test(
+    "returns isBehind true when rev-list returns positive commit count",
+    async () => {
+      const mockGit = {
+        fetch: async () => {},
+        raw: async (args) => {
+          if (args[0] === "rev-list") {
+            return "3\n";
+          }
+          return "";
+        },
+      };
+
+      const res = await checkBranchAncestry({
+        git: mockGit,
+        remote: "origin",
+        branch: "feature/existing-branch",
+      });
+
+      assert.deepStrictEqual(res, { isBehind: true, behindCount: 3 });
+    },
+  );
+
+  await t.test(
+    "returns isBehind false when rev-list returns zero commits",
+    async () => {
+      const mockGit = {
+        fetch: async () => {},
+        raw: async (args) => {
+          if (args[0] === "rev-list") {
+            return "0\n";
+          }
+          return "";
+        },
+      };
+
+      const res = await checkBranchAncestry({
+        git: mockGit,
+        remote: "origin",
+        branch: "feature/existing-branch",
+      });
+
+      assert.deepStrictEqual(res, { isBehind: false, behindCount: 0 });
+    },
+  );
+});
+
+test("git skill - pushBranch unit tests", async (t) => {
+  await t.test(
+    "pushes branch to origin with default flags and an explicit refspec",
+    async () => {
+      const { git, calls } = makeRepoMock({ branch: "feature/safe-branch" });
+      const res = await pushBranch({ git });
+      assert.strictEqual(res.remote, "origin");
+      assert.strictEqual(res.branch, "feature/safe-branch");
+      assert.strictEqual(res.pushed, true);
+      assert.deepStrictEqual(calls.push, [
+        {
+          remote: "origin",
+          ref: "refs/heads/feature/safe-branch:refs/heads/feature/safe-branch",
+          flags: [],
+        },
+      ]);
+      assert.deepStrictEqual(calls.raw[0], [
+        "check-ref-format",
+        "--branch",
+        "feature/safe-branch",
+      ]);
+      assert.deepStrictEqual(
+        calls.raw.find((a) => a[0] === "rev-list"),
+        [
+          "rev-list",
+          "--count",
+          "refs/heads/feature/safe-branch..refs/remotes/origin/feature/safe-branch",
+        ],
+      );
+    },
+  );
+
+  await t.test(
+    "force pushes with a lease and --force-if-includes, without fetching first",
+    async () => {
+      const { git, calls } = makeRepoMock({ branch: "feature/safe-branch" });
+      const res = await pushBranch({
+        git,
+        branch: "feature/explicit-branch",
+        force: true,
+        setUpstream: true,
+        dryRun: true,
+      });
+
+      assert.strictEqual(res.force, true);
+      assert.strictEqual(res.setUpstream, true);
+      assert.strictEqual(res.dryRun, true);
+      assert.strictEqual(res.pushed, false);
+      assert.deepStrictEqual(calls.push[0].flags, [
+        "--force-with-lease",
+        "--force-if-includes",
+        "-u",
+        "--dry-run",
+      ]);
+      assert.deepStrictEqual(calls.fetch, []);
+
+      // A real (non-dry-run) force push must not fetch either: that would refresh the lease.
+      const real = makeRepoMock({ branch: "feature/safe-branch" });
+      await pushBranch({ git: real.git, force: true });
+      assert.deepStrictEqual(real.calls.fetch, []);
+      assert.ok(!real.calls.raw.some((a) => a[0] === "rev-list"));
+    },
+  );
+
+  await t.test(
+    "rejects branch arguments that are refspecs or invalid ref names",
+    async () => {
+      for (const branch of [
+        "feat:main",
+        "HEAD:main",
+        ":feature",
+        "+feature",
+        "feature..x",
+        "feature.lock",
+      ]) {
+        const { git, calls } = makeRepoMock({ branch: "feature/safe-branch" });
+        await assert.rejects(pushBranch({ git, branch }), /branch/i, branch);
+        assert.deepStrictEqual(calls.push, [], branch);
+        assert.deepStrictEqual(calls.fetch, [], branch);
+      }
+      for (const branch of ["feat:main", ":feature", "+feat", "HEAD:main"]) {
+        assert.throws(() => assertPlainBranchName(branch), /branch/i, branch);
+      }
+      assert.doesNotThrow(() => assertPlainBranchName("feature/ok-1.2"));
+    },
+  );
+
+  await t.test(
+    "surfaces git check-ref-format rejections as invalid branch names",
+    async () => {
+      const { git, calls } = makeRepoMock({ branch: "feature/safe-branch" });
+      const raw = git.raw;
+      git.raw = async (args) => {
+        if (args[0] === "check-ref-format") {
+          throw new Error("fatal: 'feature/x' is not a valid branch name");
+        }
+        return raw(args);
+      };
+      await assert.rejects(
+        pushBranch({ git, branch: "feature/x" }),
+        /Invalid branch name 'feature\/x'/,
+      );
+      assert.deepStrictEqual(calls.push, []);
+    },
+  );
+
+  await t.test("throws when local branch is behind remote", async () => {
+    const mockGit = {
+      branch: async () => ({ current: "feature/behind-branch" }),
+      getRemotes: async () => [
+        { name: "origin", refs: { push: "git@github.com:user/repo.git" } },
+      ],
+      fetch: async () => {},
+      raw: async () => "2\n",
+      push: async () => {},
+    };
+
+    await assert.rejects(async () => {
+      await pushBranch({ git: mockGit, branch: "feature/behind-branch" });
+    }, /is behind 'origin\/feature\/behind-branch' by 2 commit\(s\)/);
+  });
+
+  await t.test("enforces target guardrails before push", async () => {
+    const mockGit = {
+      branch: async () => ({ current: "main" }),
+      getRemotes: async () => [
+        { name: "origin", refs: { push: "git@github.com:user/repo.git" } },
+      ],
+    };
+
+    await assert.rejects(async () => {
+      await pushBranch({ git: mockGit, branch: "main" });
+    }, /Pushing directly to protected branch 'main' is strictly prohibited/);
+  });
+});
+
+test("git skill - commit.js with --push unit tests", async (t) => {
+  await t.test(
+    "parseCommitOptions extracts message, push, and push options",
+    () => {
+      const parsed1 = parseCommitOptions(["-m", "fix: test message"]);
+      assert.strictEqual(parsed1.message, "fix: test message");
+      assert.strictEqual(parsed1.push, false);
+
+      const parsed2 = parseCommitOptions(["-m", "fix: test message", "-p"]);
+      assert.strictEqual(parsed2.message, "fix: test message");
+      assert.strictEqual(parsed2.push, true);
+      assert.strictEqual(parsed2.pushArgs.force, false);
+
+      const parsed3 = parseCommitOptions([
+        "-p",
+        "-f",
+        "-u",
+        "-m",
+        "fix: test message",
+      ]);
+      assert.strictEqual(parsed3.message, "fix: test message");
+      assert.strictEqual(parsed3.push, true);
+      assert.strictEqual(parsed3.pushArgs.force, true);
+      assert.strictEqual(parsed3.pushArgs.setUpstream, true);
+
+      const parsed4 = parseCommitOptions([
+        "-m",
+        "fix: test message",
+        "--files",
+        "file1.js",
+        "file2.js",
+      ]);
+      assert.strictEqual(parsed4.message, "fix: test message");
+      assert.deepStrictEqual(parsed4.files, ["file1.js", "file2.js"]);
+
+      // Everything after `--` is a file, even when it looks like a flag.
+      const parsed5 = parseCommitOptions([
+        "-m",
+        "docs: x",
+        "--",
+        "-A",
+        "--amend",
+        "-p",
+        "a.txt",
+      ]);
+      assert.strictEqual(parsed5.message, "docs: x");
+      assert.strictEqual(parsed5.push, false);
+      assert.deepStrictEqual(parsed5.files, ["-A", "--amend", "-p", "a.txt"]);
+    },
+  );
+
+  await t.test(
+    "parseCommitOptions signs by default and honors --no-gpg-sign",
+    () => {
+      assert.strictEqual(parseCommitOptions([]).gpgSign, true);
+      assert.strictEqual(parseCommitOptions(["-m", "docs: x"]).gpgSign, true);
+      assert.strictEqual(
+        parseCommitOptions(["-S", "-m", "docs: x"]).gpgSign,
+        true,
+      );
+      const parsed = parseCommitOptions(["--no-gpg-sign", "-m", "docs: x"]);
+      assert.strictEqual(parsed.gpgSign, false);
+      assert.strictEqual(parsed.message, "docs: x");
+    },
+  );
+
+  await t.test(
+    "createCommit commits scoped files via a NUL pathspec file, not argv",
+    async () => {
+      let pathspecContents = null;
+      let pathspecFile = null;
+      const files = [
+        "docs/README.md",
+        "--amend",
+        ...Array.from({ length: 150 }, (_, i) => `docs/${i}.md`),
+      ];
+      const { git, calls } = makeRepoMock({
+        branch: "feature/commit-scoped-test",
+        staged: ["docs/README.md"],
+      });
+      git.commit = async () => {
+        throw new Error(
+          "scoped commits must not use git.commit (no -- separator)",
+        );
+      };
+      const raw = git.raw;
+      git.raw = async (args) => {
+        if (args[0] === "commit") {
+          pathspecFile = args
+            .find((a) => a.startsWith("--pathspec-from-file="))
+            .slice("--pathspec-from-file=".length);
+          pathspecContents = await fs.readFile(pathspecFile, "utf8");
+        }
+        return raw(args);
+      };
+
+      const summary = await createCommit({
+        git,
+        message: "docs: update readme",
+        files,
+        ...builtinChecks,
+      });
+
+      assert.strictEqual(summary.commit, "fed4321");
+      assert.strictEqual(summary.branch, "feature/commit-scoped-test");
+      const rawArgs = calls.commit[0];
+      assert.deepStrictEqual(rawArgs.slice(0, 5), [
+        "commit",
+        "-s",
+        "-S",
+        "-m",
+        "docs: update readme",
+      ]);
+      assert.ok(rawArgs.includes("--pathspec-file-nul"));
+      assert.ok(
+        !rawArgs.some((a) => files.includes(a)),
+        "paths must not appear in argv",
+      );
+      assert.deepStrictEqual(pathspecContents.split("\0").slice(0, -1), files);
+      await assert.rejects(
+        fs.access(pathspecFile),
+        "pathspec file is removed after the commit",
+      );
+      // The scoped diff is chunked (152 paths > 100 per chunk) and every chunk uses `--`.
+      assert.strictEqual(calls.diff.length, 2);
+      for (const args of calls.diff) {
+        assert.deepStrictEqual(args.slice(7, 9), ["--cached", "--"]);
+      }
+      assert.deepStrictEqual(
+        calls.diff.flatMap((a) => a.slice(9)),
+        files,
+      );
+    },
+  );
+
+  await t.test(
+    "createCommit --no-gpg-sign applies to scoped commits too",
+    async () => {
+      const { git, calls } = makeRepoMock({ staged: ["docs/README.md"] });
+      await createCommit({
+        git,
+        message: "docs: x",
+        files: ["docs/README.md"],
+        gpgSign: false,
+        ...builtinChecks,
+      });
+      assert.deepStrictEqual(calls.commit[0].slice(0, 3), [
+        "commit",
+        "-s",
+        "--no-gpg-sign",
+      ]);
+    },
+  );
+
+  await t.test(
+    "createCommit invokes pushBranch when push is true",
+    async () => {
+      const { git, calls } = makeRepoMock({
+        branch: "feature/commit-push-test",
+        staged: ["docs/README.md"],
+      });
+      const result = await createCommit({
+        git,
+        message: "docs: update readme documentation",
+        ...builtinChecks,
+        push: true,
+        pushOptions: { setUpstream: true },
+      });
+
+      assert.strictEqual(result.commit, "def5678");
+      assert.strictEqual(result.branch, "feature/commit-push-test");
+      assert.ok(result.pushResult);
+      assert.strictEqual(result.pushResult.remote, "origin");
+      assert.strictEqual(result.pushResult.branch, "feature/commit-push-test");
+      assert.deepStrictEqual(calls.push, [
+        {
+          remote: "origin",
+          ref: "refs/heads/feature/commit-push-test:refs/heads/feature/commit-push-test",
+          flags: ["-u"],
+        },
+      ]);
+    },
+  );
+
+  await t.test(
+    "createCommit rejects conflicting branch push override",
+    async () => {
+      const { git: mockGit } = makeRepoMock({
+        branch: "feature/branch-a",
+        staged: ["docs/README.md"],
+      });
+
+      await assert.rejects(async () => {
+        await createCommit({
+          git: mockGit,
+          message: "docs: test commit",
+          ...builtinChecks,
+          push: true,
+          pushOptions: { branch: "feature/different-branch" },
+        });
+      }, /Cannot push branch 'feature\/different-branch' after committing to 'feature\/branch-a'/);
+    },
+  );
+});
+
+test("git skill - enhanced validatePushTarget guardrails", async (t) => {
+  await t.test("throws when branch ends with /main or /master", () => {
+    assert.throws(() => {
+      validatePushTarget({ remote: "origin", branch: "origin/main" });
+    }, /Pushing directly to protected branch 'origin\/main' is strictly prohibited/);
+
+    assert.throws(() => {
+      validatePushTarget({ remote: "origin", branch: "feature/master" });
+    }, /Pushing directly to protected branch 'feature\/master' is strictly prohibited/);
+  });
+
+  await t.test("throws when remote name is not origin", () => {
+    assert.throws(() => {
+      validatePushTarget({ remote: "rancher", branch: "feature/safe-branch" });
+    }, /Pushing directly to remote 'rancher' is strictly prohibited/);
+
+    assert.throws(() => {
+      validatePushTarget({
+        remote: "rancher/fork",
+        branch: "feature/safe-branch",
+      });
+    }, /Pushing directly to remote 'rancher\/fork' is strictly prohibited/);
+  });
+
+  await t.test("throws when remote is not configured in remotesList", () => {
+    assert.throws(() => {
+      validatePushTarget({
+        remote: "origin",
+        branch: "feature/safe-branch",
+        remotesList: [
+          { name: "other", refs: { push: "git@github.com:myuser/repo.git" } },
+        ],
+      });
+    }, /Remote 'origin' is not configured in git remotes/);
+  });
+
+  await t.test("throws when remote has no configured push or fetch URL", () => {
+    const emptyUrlRemotes = [
+      {
+        name: "origin",
+        refs: {},
+      },
+    ];
+
+    assert.throws(() => {
+      validatePushTarget({
+        remote: "origin",
+        branch: "feature/safe-branch",
+        remotesList: emptyUrlRemotes,
+      });
+    }, /has no configured push or fetch URL/);
+  });
+
+  await t.test("throws when fork owner does not match allowedOwner", () => {
+    const forkRemotes = [
+      {
+        name: "origin",
+        refs: { push: "git@github.com:otheruser/terraform-provider-file.git" },
+      },
+    ];
+
+    assert.throws(() => {
+      validatePushTarget({
+        remote: "origin",
+        branch: "feature/safe-branch",
+        remotesList: forkRemotes,
+        allowedOwner: "myexpecteduser",
+      });
+    }, /does not match expected fork identity/);
+  });
+
+  await t.test(
+    "throws when getRemotes fails or returns empty in pushBranch",
+    async () => {
+      const mockGitError = {
+        branch: async () => ({ current: "feature/safe-branch" }),
+        getRemotes: async () => {
+          throw new Error("git error");
+        },
+      };
+
+      await assert.rejects(
+        async () => pushBranch({ git: mockGitError }),
+        /Failed to discover configured git remotes/,
+      );
+
+      const mockGitEmpty = {
+        branch: async () => ({ current: "feature/safe-branch" }),
+        getRemotes: async () => [],
+      };
+
+      await assert.rejects(
+        async () => pushBranch({ git: mockGitEmpty }),
+        /No configured git remotes found/,
+      );
+    },
+  );
+});
+
+test("git skill - parseAmendArgs unit tests", async (t) => {
+  await t.test(
+    "defaults to empty message, signoff true, resetAuthor false, push false, remote origin",
+    () => {
+      const parsed = parseAmendArgs([]);
+      assert.deepStrictEqual(parsed, {
+        message: "",
+        signoff: true,
+        resetAuthor: false,
+        gpgSign: true,
+        push: false,
+        remote: "origin",
+        branch: "",
+        dryRun: false,
+        help: false,
+      });
+    },
+  );
+
+  await t.test("parses -m / --message flags", () => {
+    assert.strictEqual(
+      parseAmendArgs(["-m", "fix: amended title"]).message,
+      "fix: amended title",
+    );
+    assert.strictEqual(
+      parseAmendArgs(["--message=fix: amended title"]).message,
+      "fix: amended title",
+    );
+  });
+
+  await t.test("parses -s, --signoff, and --no-signoff", () => {
+    assert.strictEqual(parseAmendArgs(["--no-signoff"]).signoff, false);
+    assert.strictEqual(parseAmendArgs(["--no-signoff", "-s"]).signoff, true);
+    assert.strictEqual(
+      parseAmendArgs(["--no-signoff", "--signoff"]).signoff,
+      true,
+    );
+  });
+
+  await t.test(
+    "parses --reset-author, -p / --push, -n / --dry-run, and help flags",
+    () => {
+      const parsed = parseAmendArgs(["--reset-author", "-p", "-n", "-h"]);
+      assert.strictEqual(parsed.resetAuthor, true);
+      assert.strictEqual(parsed.push, true);
+      assert.strictEqual(parsed.dryRun, true);
+      assert.strictEqual(parsed.help, true);
+    },
+  );
+
+  await t.test("parses -S and --no-gpg-sign", () => {
+    assert.strictEqual(parseAmendArgs(["-S"]).gpgSign, true);
+    assert.strictEqual(parseAmendArgs(["--no-gpg-sign"]).gpgSign, false);
+  });
+
+  await t.test("parses -r and -b flags", () => {
+    const parsed = parseAmendArgs(["-r", "my-remote", "-b", "feature/branch"]);
+    assert.strictEqual(parsed.remote, "my-remote");
+    assert.strictEqual(parsed.branch, "feature/branch");
+  });
+});
+
+test("git skill - amendCommit unit tests", async (t) => {
+  await t.test("throws when on a detached HEAD", async () => {
+    const mockGit = {
+      branch: async () => ({ current: "HEAD" }),
+    };
+
+    await assert.rejects(async () => {
+      await amendCommit({ git: mockGit });
+    }, /Cannot amend on a detached HEAD/);
+  });
+
+  await t.test("throws when on protected branch main or master", async () => {
+    const mockGit = {
+      branch: async () => ({ current: "main" }),
+    };
+
+    await assert.rejects(async () => {
+      await amendCommit({ git: mockGit });
+    }, /Amending commits directly on protected branch 'main' is strictly prohibited/);
+  });
+
+  await t.test(
+    "throws when branch argument does not match current checked out branch",
+    async () => {
+      const mockGit = {
+        branch: async () => ({ current: "feature/test-amend" }),
+      };
+
+      await assert.rejects(async () => {
+        await amendCommit({ git: mockGit, branch: "other-branch" });
+      }, /Cannot amend branch 'other-branch' while checked out on 'feature\/test-amend'/);
+    },
+  );
+
+  await t.test("throws when repository has no commits to amend", async () => {
+    const mockGit = {
+      branch: async () => ({ current: "feature/test-amend" }),
+      getRemotes: async () => [
+        { name: "origin", refs: { push: "git@github.com:myuser/repo.git" } },
+      ],
+      log: async () => ({ latest: null }),
+    };
+
+    await assert.rejects(async () => {
+      await amendCommit({ git: mockGit });
+    }, /No commits found in repository to amend/);
+  });
+
+  await t.test(
+    "keeps the full previous message with --no-edit, signing off and signing",
+    async () => {
+      const body =
+        "docs: previous commit message\n\nLonger body.\n\nCo-authored-by: A <a@example.com>\nSigned-off-by: B <b@example.com>\n";
+      const { git, calls } = makeRepoMock({
+        branch: "feature/test-amend",
+        body,
+        amendFiles: ["docs/README.md"],
+      });
+      const validated = [];
+      const res = await amendCommit({
+        git,
+        checkSpellingFn: async () => ({ valid: true }),
+        lintCommitFn: async (args) => {
+          validated.push(args);
+          return { status: "valid" };
+        },
+      });
+
+      assert.strictEqual(res.commit, "fed4321");
+      assert.strictEqual(res.branch, "feature/test-amend");
+      assert.strictEqual(res.message, body.trimEnd());
+      // The whole message (body and trailers) is validated, not only the subject.
+      assert.strictEqual(validated[0].message, body.trimEnd());
+      assert.deepStrictEqual(validated[0].files, ["docs/README.md"]);
+      assert.deepStrictEqual(calls.commit, [
+        ["commit", "--amend", "-s", "-S", "--no-edit"],
+      ]);
+      assert.ok(calls.raw.some((a) => a.join(" ") === "log -1 --format=%B"));
+      assert.ok(
+        calls.diff.some((a) => a.includes("HEAD~1") && a.includes("--cached")),
+      );
+    },
+  );
+
+  await t.test(
+    "validates a reused BREAKING CHANGE footer from the body",
+    async () => {
+      const body =
+        "docs: previous message\n\nBREAKING CHANGE: drops an option\n";
+      const { git, calls } = makeRepoMock({
+        branch: "feature/test-amend",
+        body,
+        amendFiles: ["docs/README.md"],
+      });
+      await assert.rejects(
+        amendCommit({ git, ...builtinChecks }),
+        /Non-product change/,
+      );
+      assert.deepStrictEqual(calls.commit, []);
+    },
+  );
+
+  await t.test("lists the whole index for a root commit", async () => {
+    const { git, calls } = makeRepoMock({
+      branch: "feature/test-amend",
+      body: "docs: root\n",
+      hasParent: false,
+      amendFiles: ["internal/a.go"],
+    });
+    const validated = [];
+    await amendCommit({
+      git,
+      lintCommitFn: async (args) => {
+        validated.push(args);
+        return { status: "valid" };
+      },
+    });
+    assert.deepStrictEqual(validated[0].files, ["internal/a.go"]);
+    assert.strictEqual(validated[0].affectsProduct, true);
+    assert.ok(!calls.diff.some((a) => a.includes("HEAD~1")));
+  });
+
+  await t.test(
+    "updates commit message and supports resetAuthor and dryRun",
+    async () => {
+      const { git, calls } = makeRepoMock({
+        branch: "feature/test-amend",
+        body: "old message\n",
+      });
+      const res = await amendCommit({
+        git,
+        message: "docs: updated message",
+        resetAuthor: true,
+        dryRun: true,
+        push: true,
+        ...builtinChecks,
+      });
+
+      assert.strictEqual(res.dryRun, true);
+      assert.strictEqual(res.commit, "abc1234");
+      assert.strictEqual(res.message, "docs: updated message");
+      assert.strictEqual(res.pushResult.pushed, false);
+      assert.strictEqual(res.pushResult.dryRun, true);
+      assert.deepStrictEqual(calls.commit, []);
+      assert.deepStrictEqual(calls.push, []);
+    },
+  );
+
+  await t.test(
+    "passes --reset-author and a new message, and --no-gpg-sign when gpgSign is false",
+    async () => {
+      const { git, calls } = makeRepoMock({
+        branch: "feature/test-amend",
+        body: "docs: old message\n",
+      });
+      await amendCommit({
+        git,
+        message: "docs: new",
+        resetAuthor: true,
+        gpgSign: false,
+        ...builtinChecks,
+      });
+      assert.deepStrictEqual(calls.commit, [
+        [
+          "commit",
+          "--amend",
+          "-s",
+          "--no-gpg-sign",
+          "--reset-author",
+          "-m",
+          "docs: new",
+        ],
+      ]);
+      const nosign = makeRepoMock({
+        branch: "feature/test-amend",
+        body: "docs: old message\n",
+      });
+      await amendCommit({ git: nosign.git, signoff: false, ...builtinChecks });
+      assert.deepStrictEqual(nosign.calls.commit, [
+        ["commit", "--amend", "-S", "--no-edit"],
+      ]);
+    },
+  );
+
+  await t.test(
+    "force-pushes with a lease and --force-if-includes when push is true",
+    async () => {
+      const { git, calls } = makeRepoMock({
+        branch: "feature/test-amend",
+        body: "docs: old\n",
+      });
+      const res = await amendCommit({
+        git,
+        message: "docs: amend and push",
+        push: true,
+        ...builtinChecks,
+      });
+
+      assert.strictEqual(res.commit, "fed4321");
+      assert.ok(res.pushResult);
+      assert.strictEqual(res.pushResult.force, true);
+      assert.deepStrictEqual(calls.push, [
+        {
+          remote: "origin",
+          ref: "refs/heads/feature/test-amend:refs/heads/feature/test-amend",
+          flags: ["--force-with-lease", "--force-if-includes"],
+        },
+      ]);
+      assert.deepStrictEqual(calls.fetch, []);
+    },
+  );
+});
+
+test("git skill - getCommitFiles unit tests", async (t) => {
+  await t.test(
+    "calls git raw diff-tree with --root and returns file list",
+    async () => {
+      let capturedArgs = null;
+      const mockGit = {
+        raw: async (args) => {
+          capturedArgs = args;
+          return "internal/provider.go\ndocs/README.md\n";
+        },
+      };
+
+      const files = await getCommitFiles({ git: mockGit, commit: "abc1234" });
+      assert.deepStrictEqual(files, ["internal/provider.go", "docs/README.md"]);
+      assert.deepStrictEqual(capturedArgs, [
+        "-c",
+        "core.quotepath=false",
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "abc1234",
+      ]);
+    },
+  );
+
+  await t.test("defaults commit target to HEAD", async () => {
+    let capturedArgs = null;
+    const mockGit = {
+      raw: async (args) => {
+        capturedArgs = args;
+        return "";
+      },
+    };
+
+    const files = await getCommitFiles({ git: mockGit });
+    assert.deepStrictEqual(files, []);
+    assert.strictEqual(capturedArgs[capturedArgs.length - 1], "HEAD");
+  });
 });

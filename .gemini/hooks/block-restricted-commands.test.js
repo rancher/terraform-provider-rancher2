@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath, URL } from "node:url";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 function runHook(inputPayload) {
   return new Promise((resolve, reject) => {
@@ -656,4 +658,101 @@ test("block-restricted-commands.js deterministic guardrail rules", async (t) => 
       );
     },
   );
+
+  await t.test(
+    "allows git skill scripts (push.js, commit.js, amend.js)",
+    async () => {
+      for (const cmd of [
+        "node .gemini/skills/git/scripts/push.js",
+        "node .gemini/skills/git/scripts/push.js --dry-run",
+        "node .gemini/skills/git/scripts/push.js -r origin -b my-branch -f",
+        'node .gemini/skills/git/scripts/commit.js -m "fix: message" --push',
+        'node .gemini/skills/git/scripts/amend.js -m "fix: updated message"',
+        "node .gemini/skills/git/scripts/amend.js --push",
+      ]) {
+        const res = await runHook({
+          tool_name: "run_shell_command",
+          tool_input: { command: cmd },
+        });
+        assert.strictEqual(
+          parseJSON(res.stdout).decision,
+          "allow",
+          `Expected "${cmd}" to be allowed`,
+        );
+      }
+    },
+  );
+
+  await t.test("blocks macOS /private/ system paths", async () => {
+    for (const payload of [
+      {
+        tool_name: "read_file",
+        tool_input: { file_path: "/private/etc/sudoers" },
+      },
+      {
+        tool_name: "write_file",
+        tool_input: { file_path: "/private/var/db/x" },
+      },
+      {
+        tool_name: "run_shell_command",
+        tool_input: { command: "cat /private/etc/master.passwd" },
+      },
+    ]) {
+      const res = await runHook(payload);
+      assert.strictEqual(
+        parseJSON(res.stdout).decision,
+        "deny",
+        `Expected ${JSON.stringify(payload)} to be denied`,
+      );
+    }
+  });
+
+  await t.test(
+    "blocks access to the hook rule data (constants.js, test-vectors.json)",
+    async () => {
+      for (const file of [
+        ".gemini/hooks/constants.js",
+        ".gemini/hooks/test-vectors.json",
+      ]) {
+        const res = await runHook({
+          tool_name: "write_file",
+          tool_input: { file_path: file },
+        });
+        assert.strictEqual(
+          parseJSON(res.stdout).decision,
+          "deny",
+          `Expected writing "${file}" to be denied`,
+        );
+      }
+    },
+  );
+});
+
+test("block-restricted-commands.js runs when invoked through a symlink", async () => {
+  const hookPath = fileURLToPath(
+    new URL("./block-restricted-commands.js", import.meta.url),
+  );
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hook-link-"));
+  try {
+    const link = path.join(tmp, "block-restricted-commands.js");
+    await fs.symlink(hookPath, link);
+    const res = await new Promise((resolve, reject) => {
+      const child = spawn("node", [link]);
+      let stdout = "";
+      child.stdout.on("data", (d) => {
+        stdout += d.toString();
+      });
+      child.on("close", (code) => resolve({ code, stdout }));
+      child.on("error", reject);
+      child.stdin.end(
+        JSON.stringify({
+          tool_name: "run_shell_command",
+          tool_input: { command: "rm -rf /" },
+        }),
+      );
+    });
+    assert.strictEqual(parseJSON(res.stdout).decision, "deny");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
 });

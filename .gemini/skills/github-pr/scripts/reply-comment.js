@@ -1,6 +1,15 @@
 #!/usr/bin/env node
-import { getCurrentPRNumber, getOctokit, getRepoDetails } from "./auth.js";
+import {
+  assertPrUrlRepo,
+  getCurrentPRNumber,
+  getOctokit,
+  getRepoDetails,
+  isOptionLike,
+  isPrUrl,
+  parsePrUrl,
+} from "./auth.js";
 import { findPR } from "./find_pr.js";
+import { isMainModule } from "./is-main-module.js";
 
 const ADD_THREAD_REPLY_MUTATION = `
 mutation($threadId: ID!, $body: String!) {
@@ -141,11 +150,45 @@ export async function replyComment({
  * - [comment_id, body]
  * - [comment_id, ...body_tokens]
  * - [pr_number, comment_id, ...body_tokens]
- * - [comment_id, ...body_tokens, pr_number]
+ * - [comment_id, ...body_tokens, pr_target] where pr_target is '#N', a PR URL, or 'current'
+ *   (a trailing bare number stays in the body: 'Fixed in PR 42')
+ * - [-p pr_target] [comment_id] [-m body]
+ * Unknown options and options without a value return `{ error }`. When the PR comes from a URL,
+ * `prUrl` is returned so the caller can check that the URL belongs to the target repository.
  * @param {Array<string>} args
- * @returns {{commentId?: number|string, body?: string, prNumber?: number}}
+ * An explicit PR number that is not positive (e.g. '#0' or '-p 0') is an error: a falsy number would
+ * otherwise fall through to comment-owner or current-branch lookup and post to an unrelated PR.
+ * `-p current` sets `pinCurrent` so the caller uses the current branch PR instead of the comment
+ * owner; a positional 'current' is the default, which prefers the PR that owns the comment.
+ * @returns {{commentId?: number|string, body?: string, prNumber?: number, prTarget?: string, prUrl?: string,
+ *   pinCurrent?: boolean, error?: string}}
  */
 export function parseReplyArgs(args) {
+  const parsed = parseReplyArgsLoose(args);
+  if (parsed.error) {
+    return parsed;
+  }
+  if (
+    parsed.prNumber !== undefined &&
+    !(Number.isSafeInteger(parsed.prNumber) && parsed.prNumber > 0)
+  ) {
+    return { error: "The PR number must be a positive integer." };
+  }
+  // Same lookup the loose parser uses for -p/--pr, so both agree on which argument is the target
+  const prIndex = (args || []).findIndex((a) => a === "-p" || a === "--pr");
+  if (prIndex !== -1 && String(args[prIndex + 1]).trim() === "current") {
+    parsed.pinCurrent = true;
+  }
+  return parsed;
+}
+
+/**
+ * Positional parsing behind parseReplyArgs; the PR number is not range-checked here.
+ * @param {Array<string>} args
+ * @returns {{commentId?: number|string, body?: string, prNumber?: number, prTarget?: string, prUrl?: string,
+ *   error?: string}}
+ */
+function parseReplyArgsLoose(args) {
   if (!args || args.length < 2) {
     return {};
   }
@@ -155,35 +198,59 @@ export function parseReplyArgs(args) {
   let commentId;
   let body;
 
-  const isUrl = (v) => /\/pull\/(\d+)/.test(String(v || ""));
+  let prUrl;
+  const isUrl = (v) => isPrUrl(String(v || ""));
   const isNum = (v) => /^#?\d+$/.test(String(v || "").trim()) || isUrl(v);
   const toNum = (v) => {
-    const s = String(v).trim();
-    const urlMatch = s.match(/\/pull\/(\d+)/);
-    if (urlMatch) {
-      return parseInt(urlMatch[1], 10);
+    const parsed = parsePrUrl(String(v));
+    if (parsed) {
+      prUrl = String(v).trim();
+      return parsed.number;
     }
-    return parseInt(s.replace(/^#/, ""), 10);
+    return parseInt(String(v).trim().replace(/^#/, ""), 10);
   };
   const isRef = (v) => isNum(v) || String(v || "").startsWith("PRRT_");
   const toRef = (v) =>
     String(v || "").startsWith("PRRT_") ? String(v).trim() : toNum(v);
+  // Only an explicit form marks a trailing argument as the PR; a bare trailing number is body text
+  const isExplicitPr = (v) =>
+    /^#\d+$/.test(String(v || "").trim()) || isUrl(v) || v === "current";
 
   let cleanArgs = [...args];
   let explicitBody = null;
 
   const prIndex = cleanArgs.findIndex((a) => a === "-p" || a === "--pr");
-  if (prIndex !== -1 && prIndex + 1 < cleanArgs.length) {
+  if (prIndex !== -1) {
     const rawPr = cleanArgs[prIndex + 1];
+    if (rawPr === undefined || rawPr.trim() === "" || isOptionLike(rawPr)) {
+      return { error: `Option '${cleanArgs[prIndex]}' requires a value.` };
+    }
     prTarget = rawPr;
     prNumber = isNum(rawPr) ? toNum(rawPr) : undefined;
     cleanArgs.splice(prIndex, 2);
   }
 
   const mIndex = cleanArgs.findIndex((a) => a === "-m" || a === "--body");
-  if (mIndex !== -1 && mIndex + 1 < cleanArgs.length) {
+  if (mIndex !== -1) {
+    if (
+      mIndex + 1 >= cleanArgs.length ||
+      cleanArgs
+        .slice(mIndex + 1)
+        .join(" ")
+        .trim() === ""
+    ) {
+      return { error: `Option '${cleanArgs[mIndex]}' requires a value.` };
+    }
     explicitBody = cleanArgs.slice(mIndex + 1).join(" ");
     cleanArgs = cleanArgs.slice(0, mIndex);
+  }
+
+  // Never post a mistyped flag (e.g. '--dry-run') as reply text
+  const unknown = cleanArgs.find((a) => isOptionLike(a));
+  if (unknown) {
+    return {
+      error: `Unknown option: ${unknown}. Use -m for a body that starts with '-'.`,
+    };
   }
 
   if (explicitBody !== null) {
@@ -231,6 +298,9 @@ export function parseReplyArgs(args) {
     const res = { prNumber, commentId, body };
     if (prTarget !== undefined && !isNum(prTarget) && prTarget !== "current") {
       res.prTarget = prTarget;
+    }
+    if (prUrl !== undefined) {
+      res.prUrl = prUrl;
     }
     return res;
   }
@@ -305,7 +375,7 @@ export function parseReplyArgs(args) {
       commentId = toRef(arg1);
       prNumber = isNum(arg0) ? toNum(arg0) : undefined;
       body = cleanArgs.slice(2).join(" ");
-    } else if (isRef(arg0) && (isNum(lastArg) || lastArg === "current")) {
+    } else if (isRef(arg0) && isExplicitPr(lastArg)) {
       commentId = toRef(arg0);
       body = cleanArgs.slice(1, -1).join(" ");
       prNumber = lastArg === "current" ? undefined : toNum(lastArg);
@@ -319,26 +389,86 @@ export function parseReplyArgs(args) {
   if (prTarget !== undefined && !isNum(prTarget) && prTarget !== "current") {
     res.prTarget = prTarget;
   }
+  if (prUrl !== undefined) {
+    res.prUrl = prUrl;
+  }
   return res;
+}
+
+/**
+ * Resolves the PR that owns a review comment or issue comment.
+ * @param {object} params
+ * @param {import('octokit').Octokit} params.octokit
+ * @param {string} params.owner
+ * @param {string} params.repo
+ * @param {number|string} params.commentId - Numeric comment ID (optionally '#'-prefixed)
+ * @returns {Promise<number|undefined>} The PR number, or undefined when the comment cannot be found
+ */
+export async function lookupCommentPrNumber({
+  octokit,
+  owner,
+  repo,
+  commentId,
+}) {
+  const numericCommentId =
+    typeof commentId === "string"
+      ? parseInt(commentId.replace(/^#/, ""), 10)
+      : commentId;
+  if (!numericCommentId || isNaN(numericCommentId)) {
+    return undefined;
+  }
+  const prFromUrl = (url) => {
+    const extracted = parseInt(
+      String(url || "")
+        .split("/")
+        .pop(),
+      10,
+    );
+    return isNaN(extracted) ? undefined : extracted;
+  };
+  try {
+    const { data: comment } = await octokit.rest.pulls.getReviewComment({
+      owner,
+      repo,
+      comment_id: numericCommentId,
+    });
+    return prFromUrl(comment.pull_request_url);
+  } catch {
+    try {
+      const { data: issueComment } = await octokit.rest.issues.getComment({
+        owner,
+        repo,
+        comment_id: numericCommentId,
+      });
+      return prFromUrl(issueComment.issue_url);
+    } catch {
+      return undefined;
+    }
+  }
 }
 
 /**
  * Prints help and usage information.
  */
 export function printHelp() {
-  console.log(`Usage: reply-comment.js <comment_id_or_thread_id> <body> [pr_number_or_current]
+  console.log(`Usage: reply-comment.js <comment_id_or_thread_id> <body> [#pr_number|pr_url|current]
    or: reply-comment.js [pr_number_or_current] <comment_id_or_thread_id> <body>
    or: reply-comment.js <comment_id_or_thread_id> -m <body>
 
 Arguments:
   comment_id_or_thread_id      Numeric review comment ID or GraphQL Thread ID (PRRT_...)
   body                         Reply body text
-  pr_number_or_current         PR number, URL, or 'current' (default: 'current')
+  pr_number_or_current         PR number, URL, or 'current' (default: 'current'). A trailing PR must be
+                               written as '#N', a URL, or 'current'; a trailing bare number is body text.
 
 Options:
-  -p, --pr <pr_target>         Target PR number, URL, or 'current' (unambiguous)
+  -p, --pr <pr_target>         Target PR number, URL, branch, or 'current' (unambiguous; '-p current'
+                               uses the current branch PR instead of the PR that owns the comment)
   -m, --body <text>            Specify reply body explicitly
   -h, --help                   Show this help message
+
+Unknown options are rejected. A PR URL must point at the target repository.
+If an explicit PR target cannot be resolved, the script fails instead of guessing.
 
 Environment Variables:
   GH_REPO / GITHUB_REPOSITORY  Target repository in 'owner/repo' format (overrides git remote detection)
@@ -356,14 +486,22 @@ async function main() {
   const {
     prNumber: parsedPr,
     prTarget,
+    prUrl,
+    pinCurrent,
     commentId,
     body,
+    error: parseError,
   } = parseReplyArgs(args);
   let prNumber = parsedPr;
 
+  if (parseError) {
+    console.error(`❌ Error: ${parseError}`);
+    process.exit(1);
+  }
+
   if (!commentId || !body) {
     console.error(
-      "Usage: reply-comment.js <comment_id_or_thread_id> <body> [pr_number_or_current]",
+      "Usage: reply-comment.js <comment_id_or_thread_id> <body> [#pr_number|pr_url|current]",
     );
     console.error(
       "   or: reply-comment.js [pr_number_or_current] <comment_id_or_thread_id> <body>",
@@ -374,61 +512,40 @@ async function main() {
   const { owner, repo } = await getRepoDetails();
   const octokit = await getOctokit();
 
-  if (
-    (!prNumber || isNaN(prNumber)) &&
-    !String(commentId).startsWith("PRRT_")
-  ) {
-    if (prTarget && prTarget !== "current") {
-      try {
-        const pr = await findPR({ octokit, owner, repo, target: prTarget });
-        prNumber = pr?.number;
-      } catch {
-        // Fall back to current branch or comment lookup
-      }
+  try {
+    if (prUrl) {
+      assertPrUrlRepo(prUrl, owner, repo);
     }
-    if (!prNumber) {
+    if (pinCurrent) {
+      // An explicit '-p current' pins the current branch PR; never redirect to the comment's owner
       prNumber = await getCurrentPRNumber(octokit, { owner, repo });
+      if (!prNumber) {
+        throw new Error(
+          "No open PR found for the current branch ('-p current').",
+        );
+      }
+    } else if (
+      (!prNumber || isNaN(prNumber)) &&
+      prTarget &&
+      prTarget !== "current"
+    ) {
+      // An explicit PR target that cannot be resolved is an error, never a silent fallback
+      const pr = await findPR({ octokit, owner, repo, target: prTarget });
+      prNumber = pr?.number;
     }
+  } catch (err) {
+    console.error(`❌ Error: ${err.message}`);
+    process.exit(1);
   }
 
   if (
     (!prNumber || isNaN(prNumber)) &&
     !String(commentId).startsWith("PRRT_")
   ) {
-    const numericCommentId =
-      typeof commentId === "string"
-        ? parseInt(commentId.replace(/^#/, ""), 10)
-        : commentId;
-    try {
-      const { data: comment } = await octokit.rest.pulls.getReviewComment({
-        owner,
-        repo,
-        comment_id: numericCommentId,
-      });
-      if (comment.pull_request_url) {
-        const parts = comment.pull_request_url.split("/");
-        const extractedPr = parseInt(parts[parts.length - 1], 10);
-        if (!isNaN(extractedPr)) {
-          prNumber = extractedPr;
-        }
-      }
-    } catch {
-      try {
-        const { data: issueComment } = await octokit.rest.issues.getComment({
-          owner,
-          repo,
-          comment_id: numericCommentId,
-        });
-        if (issueComment.issue_url) {
-          const parts = issueComment.issue_url.split("/");
-          const extractedPr = parseInt(parts[parts.length - 1], 10);
-          if (!isNaN(extractedPr)) {
-            prNumber = extractedPr;
-          }
-        }
-      } catch {
-        // Ignore if not an issue comment
-      }
+    // Prefer the PR that owns the comment over the current branch PR
+    prNumber = await lookupCommentPrNumber({ octokit, owner, repo, commentId });
+    if (!prNumber) {
+      prNumber = await getCurrentPRNumber(octokit, { owner, repo });
     }
   }
 
@@ -456,9 +573,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

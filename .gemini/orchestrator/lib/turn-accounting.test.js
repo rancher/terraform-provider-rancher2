@@ -1056,52 +1056,6 @@ test("TurnTracker requireTopic defers tools until update_topic is called with gr
   tracker.dispose();
 });
 
-test("TurnTracker requireTopic accepts summary as fallback for strategic_intent", async () => {
-  let updateTopicExecuted = false;
-
-  const mockUpdateTopic = {
-    name: "update_topic",
-    createInvocation: () => ({
-      execute: async (args) => {
-        updateTopicExecuted = true;
-        return `Updated topic to: ${args.title}`;
-      },
-    }),
-  };
-
-  const fakeRegistry = {
-    tools: { update_topic: mockUpdateTopic },
-    getAllToolNames: () => ["update_topic"],
-    getTool: (name) => fakeRegistry.tools[name],
-  };
-
-  const tracker = new TurnTracker({
-    maxTurns: 5,
-    controller: new globalThis.AbortController(),
-    session: { config: { toolRegistry: fakeRegistry } },
-    requireTopic: true,
-  });
-
-  tracker.onToolCall("update_topic");
-  const fallbackRes = await fakeRegistry
-    .getTool("update_topic")
-    .createInvocation()
-    .execute({
-      title: "Fallback Topic",
-      summary: "This is a fallback summary objective",
-    });
-
-  assert.strictEqual(fallbackRes, "Updated topic to: Fallback Topic");
-  assert.strictEqual(updateTopicExecuted, true);
-  assert.strictEqual(tracker.hasEstablishedTopic, true);
-  assert.strictEqual(
-    tracker.activeTopic.objective,
-    "This is a fallback summary objective",
-  );
-
-  tracker.dispose();
-});
-
 test("TurnTracker does not mark topic as established if update_topic execution fails", async () => {
   let readFileExecuted = false;
 

@@ -2,6 +2,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Octokit } from "octokit";
+import { isMainModule } from "./is-main-module.js";
 
 export const sys = {
   execFileAsync: promisify(execFile),
@@ -181,8 +182,8 @@ export async function getRepoDetails() {
       "get-url",
       "upstream",
     ]);
-    const url = stdout.trim();
-    const match = url.match(/[:/]([^/]+)\/([^/.]+)(?:\.git)?$/);
+    const url = stdout.trim().replace(/\.git$/, "");
+    const match = url.match(/[:/]([^/]+)\/([^/]+)$/);
     if (match) {
       return { owner: match[1], repo: match[2] };
     }
@@ -203,8 +204,8 @@ export async function getRepoDetails() {
       "get-url",
       "origin",
     ]);
-    const url = stdout.trim();
-    const match = url.match(/[:/]([^/]+)\/([^/.]+)(?:\.git)?$/);
+    const url = stdout.trim().replace(/\.git$/, "");
+    const match = url.match(/[:/]([^/]+)\/([^/]+)$/);
     if (match) {
       return { owner: match[1], repo: match[2] };
     }
@@ -245,7 +246,8 @@ export async function getHeadOwner() {
         "get-url",
         remote,
       ]);
-      const match = stdout.trim().match(/[:/]([^/]+)\/([^/.]+)(?:\.git)?$/);
+      const url = stdout.trim().replace(/\.git$/, "");
+      const match = url.match(/[:/]([^/]+)\/([^/]+)$/);
       if (match) {
         return match[1];
       }
@@ -350,6 +352,113 @@ export async function getCurrentPRNumber(octokitInstance, repoDetails) {
 }
 
 /**
+ * Reports whether a CLI value looks like an option flag (e.g. '-d', '--draft', '--json=x').
+ * Markdown-style values such as '- item', '---', or '' are not option-like.
+ * @param {string} value - The candidate option value
+ * @returns {boolean} True when the value starts with '-' or '--' followed by a letter
+ */
+export function isOptionLike(value) {
+  return typeof value === "string" && /^--?[A-Za-z]/.test(value);
+}
+
+/**
+ * Parses a CLI pull request target that must be 'current' or a PR number.
+ * @param {string|number|null|undefined} target - 'current', empty, a positive integer, or '#<n>'
+ * @returns {number|null} The PR number, or null when the current branch PR should be used
+ * @throws {Error} When the target is neither 'current' nor a positive integer
+ */
+export function parsePrTarget(target) {
+  if (target === undefined || target === null) {
+    return null;
+  }
+  if (typeof target === "number") {
+    if (Number.isSafeInteger(target) && target > 0) {
+      return target;
+    }
+    throw new Error(
+      `Invalid PR target '${target}'. Expected a positive PR number or 'current'.`,
+    );
+  }
+  const trimmed = String(target).trim();
+  if (trimmed === "" || trimmed === "current") {
+    return null;
+  }
+  if (/^#?[1-9]\d*$/.test(trimmed)) {
+    const num = Number(trimmed.replace(/^#/, ""));
+    if (Number.isSafeInteger(num)) {
+      return num;
+    }
+  }
+  throw new Error(
+    `Invalid PR target '${trimmed}'. Expected a positive PR number or 'current'.`,
+  );
+}
+
+/**
+ * Anchored GitHub pull request URL, capturing owner, repo, and PR number.
+ * Trailing path segments, query strings, and fragments (e.g. '/files', '#discussion_r1') are allowed.
+ */
+export const PR_URL_REGEX =
+  /^https?:\/\/(?:www\.)?github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#]\S*)?$/i;
+
+/**
+ * Parses a GitHub pull request URL.
+ * @param {string} value - Candidate URL
+ * @returns {{owner: string, repo: string, number: number}|null} Parsed URL parts, or null when not a PR URL
+ */
+export function parsePrUrl(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const match = value.trim().match(PR_URL_REGEX);
+  if (!match) {
+    return null;
+  }
+  const number = Number(match[3]);
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    return null;
+  }
+  return { owner: match[1], repo: match[2].replace(/\.git$/i, ""), number };
+}
+
+/**
+ * Reports whether a value is a GitHub pull request URL.
+ * @param {string} value - Candidate URL
+ * @returns {boolean}
+ */
+export function isPrUrl(value) {
+  return parsePrUrl(value) !== null;
+}
+
+/**
+ * Validates that a PR URL points at the expected repository and returns its PR number.
+ * Owner and repo are compared case-insensitively, as GitHub does.
+ * @param {string} url - GitHub pull request URL
+ * @param {string} owner - Expected repository owner
+ * @param {string} repo - Expected repository name
+ * @returns {number} The PR number from the URL
+ * @throws {Error} When the value is not a PR URL or points at a different repository
+ */
+export function assertPrUrlRepo(url, owner, repo) {
+  const parsed = parsePrUrl(url);
+  if (!parsed) {
+    throw new Error(
+      `Invalid PR URL '${url}'. Expected https://github.com/<owner>/<repo>/pull/<number>.`,
+    );
+  }
+  if (
+    String(parsed.owner).toLowerCase() !== String(owner).toLowerCase() ||
+    String(parsed.repo).toLowerCase() !== String(repo).toLowerCase()
+  ) {
+    throw new Error(
+      `PR URL '${url}' points at ${parsed.owner}/${parsed.repo}, but the target repository is ${owner}/${repo}. ` +
+        "Set GH_REPO to target that repository.",
+    );
+  }
+  return parsed.number;
+}
+
+/**
  * Prints help and usage information.
  */
 export function printHelp() {
@@ -388,9 +497,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

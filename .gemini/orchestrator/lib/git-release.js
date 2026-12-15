@@ -1,229 +1,125 @@
-import { spawn, exec, execFile } from "node:child_process";
-import path from "node:path";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   fileAffectsProduct,
-  getProductRoots,
-  validateCommitTitle,
-} from "../../skills/git/scripts/commit.js";
-import { logError } from "./logger.js";
+  resolveProductRoots,
+} from "../../skills/git/scripts/product-roots.js";
+import { validateCommit } from "../../skills/git/scripts/commit.js";
 import { getRepoRoot } from "./utils.js";
 
+const MAX_BUFFER = 10 * 1024 * 1024;
+
+/**
+ * Injectable process helpers so tests can exercise the git flow without a repository.
+ */
 export const sys = {
-  execAsync: promisify(exec),
   execFileAsync: promisify(execFile),
-  spawnAsync: (command, args, options = {}) => {
-    return new Promise((resolve, reject) => {
-      const spawnOpts = { ...options };
-      const timeoutMs = spawnOpts.timeout || 30000;
-      if (!spawnOpts.signal && typeof AbortSignal !== "undefined" && AbortSignal.timeout) {
-        spawnOpts.signal = AbortSignal.timeout(timeoutMs);
-      }
-      
-      const child = spawn(command, args, spawnOpts);
-      let stdout = "";
-      let stderr = "";
-      if (child.stdout) {
-        child.stdout.setEncoding("utf8");
-        child.stdout.on("data", (data) => (stdout += data));
-      }
-      if (child.stderr) {
-        child.stderr.setEncoding("utf8");
-        child.stderr.on("data", (data) => (stderr += data));
-      }
-      child.on("close", (code, signal) => {
-        if (code !== 0) {
-          const isTimeout = spawnOpts.signal && spawnOpts.signal.aborted && spawnOpts.signal.reason?.name === "TimeoutError";
-          const isAborted = spawnOpts.signal && spawnOpts.signal.aborted;
-          const errorMsg = isTimeout 
-            ? `Command timed out after ${timeoutMs}ms: ${stderr}`
-            : isAborted
-              ? `Command aborted: ${stderr}`
-              : `Command failed with code ${code} (signal ${signal}): ${stderr}`;
-          const error = new Error(errorMsg);
-          error.code = code;
-          error.signal = signal;
-          error.stdout = stdout;
-          error.stderr = stderr;
-          reject(error);
-        } else {
-          resolve({ stdout, stderr });
-        }
-      });
-      child.on("error", (err) => {
-        // AbortError from signal is handled, but we reject it properly
-        if (err.name === "AbortError") {
-          const isTimeout = spawnOpts.signal && spawnOpts.signal.aborted && spawnOpts.signal.reason?.name === "TimeoutError";
-          const error = new Error(isTimeout ? `Command timed out after ${timeoutMs}ms` : "Command aborted");
-          error.stdout = stdout;
-          error.stderr = stderr;
-          reject(error);
-        } else {
-          reject(err);
-        }
-      });
-    });
-  },
+  getRepoRoot,
 };
 
 /**
+ * Runs git in the repository root so results never depend on the caller's cwd.
+ * @param {string} repoRoot
+ * @param {Array<string>} args
+ * @returns {Promise<string>} stdout
+ */
+async function git(repoRoot, args) {
+  const { stdout } = await sys.execFileAsync("git", args, {
+    cwd: repoRoot,
+    maxBuffer: MAX_BUFFER,
+  });
+  return stdout;
+}
+
+/**
+ * Resolves the repository root, preferring an explicit override.
+ * @param {string} [repoRoot]
+ * @returns {Promise<string>}
+ */
+async function resolveRoot(repoRoot) {
+  return repoRoot || (await sys.getRepoRoot());
+}
+
+/**
  * Gets the current unstaged and staged git diff.
+ * @param {{repoRoot?: string}} [options]
  * @returns {Promise<string>} The git diff
  */
-export async function getGitDiff() {
-  const repoRoot = await getRepoRoot();
-  try {
-    const { stdout } = await sys.spawnAsync(
-      "git",
-      ["diff", "--no-ext-diff", "HEAD"],
-      {
-        cwd: repoRoot,
-      },
-    );
-    return stdout;
-  } catch (err) {
-    if (err.stderr) logError(`Error executing git diff: ${err.stderr}`);
-    throw err;
-  }
+export async function getGitDiff({ repoRoot } = {}) {
+  return git(await resolveRoot(repoRoot), ["diff", "--no-ext-diff", "HEAD"]);
 }
 
 /**
- * Checks if the cached (staged) or active changes affect product files.
+ * Lists changed paths relative to HEAD plus untracked, non-ignored files.
+ * @param {string} repoRoot
+ * @returns {Promise<Array<string>>}
+ */
+export async function listChangedFiles(repoRoot) {
+  const [tracked, untracked] = await Promise.all([
+    git(repoRoot, ["diff", "-z", "--no-ext-diff", "--name-only", "HEAD"]),
+    git(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]),
+  ]);
+  return [
+    ...new Set(
+      [...tracked.split("\0"), ...untracked.split("\0")]
+        .map((f) => f.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+/**
+ * Checks whether tracked changes or new untracked files affect product files.
+ * @param {{repoRoot?: string, files?: Array<string>}} [options] - When files is
+ *   given, only those paths are evaluated (the set that will be committed).
  * @returns {Promise<boolean>}
  */
-export async function affectsProductFiles() {
-  const repoRoot = await getRepoRoot();
-  let diffFiles = "";
-  let untrackedFiles = "";
-  try {
-    const [{ stdout: dFiles }, { stdout: uFiles }] = await Promise.all([
-      sys.spawnAsync(
-        "git",
-        ["diff", "-z", "--no-ext-diff", "--name-only", "HEAD"],
-        {
-          cwd: repoRoot,
-        },
-      ),
-      sys.spawnAsync(
-        "git",
-        ["ls-files", "--others", "--exclude-standard", "-z"],
-        {
-          cwd: repoRoot,
-        },
-      ),
-    ]);
-    diffFiles = dFiles;
-    untrackedFiles = uFiles;
-  } catch (err) {
-    if (err.stderr)
-      logError(`Error executing git diff/ls-files: ${err.stderr}`);
-    throw err;
-  }
-  const changedFiles = [...diffFiles.split("\0"), ...untrackedFiles.split("\0")]
-    .map((f) => f.trim())
-    .filter(Boolean);
-  const roots = await getProductRoots();
-  return changedFiles.some((f) => fileAffectsProduct(f, roots));
+export async function affectsProductFiles({ repoRoot, files } = {}) {
+  const root = await resolveRoot(repoRoot);
+  const changedFiles =
+    Array.isArray(files) && files.length > 0
+      ? files
+      : await listChangedFiles(root);
+  const { roots, testFileSuffixes } = resolveProductRoots(root);
+  return changedFiles.some((f) =>
+    fileAffectsProduct(f, roots, { testFileSuffixes }),
+  );
 }
 
 /**
- * Validates a candidate commit message against the repository rules.
+ * Validates a candidate commit message against the repository rules, using the same path as
+ * the git skill's commit.js: `make lint-commit` with the changed files (see runLintCommit),
+ * falling back with a warning to the built-in checks when make or the target is missing.
+ * The full message is validated, so a `BREAKING CHANGE:` footer in the body is detected.
  * @param {string} message - The commit message to validate
+ * @param {object} [options]
+ * @param {string} [options.repoRoot]
+ * @param {Array<string>} [options.files] - Paths that will be committed; defaults to every
+ *   changed and untracked path
+ * @param {Function|null} [options.lintCommitFn] - See commit.js validateCommit
+ * @param {Function|null} [options.checkSpellingFn] - See commit.js validateCommit
+ * @param {Function} [options.warn] - Receives the fallback warning
  * @returns {Promise<{valid: boolean, reason?: string}>}
  */
-export async function validateMessage(message) {
-  const isProduct = await affectsProductFiles();
-  const title = (message || "").split(/\r?\n/)[0].trim();
-  const result = validateCommitTitle(title, isProduct, false);
-  return result;
-}
-
-/**
- * Stages all changes and executes a signed, validated git commit.
- * @param {string} commitMessage - The message to commit with
- * @returns {Promise<{stdout: string, stderr: string}>} The commit result
- */
-export async function stageAndCommit(commitMessage) {
-  const repoRoot = await getRepoRoot();
-
-  // Prevent commits directly to the main branch
-  let branchOutput = "";
-  try {
-    const { stdout } = await sys.spawnAsync(
-      "git",
-      ["rev-parse", "--abbrev-ref", "HEAD"],
-      {
-        cwd: repoRoot,
-      },
-    );
-    branchOutput = stdout;
-  } catch (err) {
-    if (err.stderr) logError(`Error executing git rev-parse: ${err.stderr}`);
-    throw err;
-  }
-  if (["main", "master"].includes(branchOutput.trim())) {
-    throw new Error(
-      'Commits directly to the "main" or "master" branch are not allowed.',
-    );
-  }
-
-  // Get explicitly modified and untracked files
-  const scriptPath = path.join(
-    repoRoot,
-    ".gemini/skills/git/scripts/get_modified_paths.js",
-  );
-  const { stdout: pathsOutput } = await sys.execFileAsync(
-    process.execPath,
-    [scriptPath],
-    {
-      cwd: repoRoot,
-    },
-  );
-  const modifiedPaths = pathsOutput
-    .split("\n")
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  if (modifiedPaths.length === 0) {
-    throw new Error("No modified or untracked paths found to commit.");
-  }
-
-  // Verify the message before staging or committing to prevent leaving index in a mutated state
-  const validation = await validateMessage(commitMessage);
-  if (!validation.valid) {
-    throw new Error(`Commit message validation failed: ${validation.reason}`);
-  }
-
-  // Stage files in chunks to prevent E2BIG (Argument list too long) OS errors
-  const chunkSize = 100;
-  const stageScriptPath = path.join(
-    repoRoot,
-    ".gemini/skills/git/scripts/stage-files.js",
-  );
-  for (let i = 0; i < modifiedPaths.length; i += chunkSize) {
-    const chunk = modifiedPaths.slice(i, i + chunkSize);
-    await sys.execFileAsync(
-      process.execPath,
-      [stageScriptPath, "--", ...chunk],
-      {
-        cwd: repoRoot,
-      },
-    );
-  }
-
-  // Perform signed and signed-off commit
-  const commitScriptPath = path.join(
-    repoRoot,
-    ".gemini/skills/git/scripts/commit.js",
-  );
-  const { stdout, stderr } = await sys.execFileAsync(
-    process.execPath,
-    [commitScriptPath, "-m", commitMessage],
-    {
-      cwd: repoRoot,
-    },
-  );
-  return { stdout, stderr };
+export async function validateMessage(message, options = {}) {
+  const root = await resolveRoot(options.repoRoot);
+  const files =
+    Array.isArray(options.files) && options.files.length > 0
+      ? options.files
+      : await listChangedFiles(root);
+  const { roots, testFileSuffixes } = resolveProductRoots(root);
+  return validateCommit({
+    message: message || "",
+    affectsProduct: files.some((f) =>
+      fileAffectsProduct(f, roots, { testFileSuffixes }),
+    ),
+    files,
+    repoRoot: root,
+    productRoots: roots,
+    lintCommitFn: options.lintCommitFn,
+    checkSpellingFn: options.checkSpellingFn,
+    warn: options.warn,
+  });
 }
 
 /**

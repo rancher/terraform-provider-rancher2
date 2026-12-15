@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { Buffer } from "node:buffer";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -568,7 +569,10 @@ function extractExecutables(tokens, depth = 0) {
           payloadFoundInWrapper = true;
           break;
         }
-        break; // Reached next executable token
+        // Reached the wrapped payload's executable (e.g. `rm` in `xargs -I {} rm -rf {}`).
+        // Breaking here hands control back to the outer loop, which analyzes this token as
+        // the next executable (recursively unwrapping it again if it is itself a wrapper).
+        break;
       }
 
       if (payloadFoundInWrapper) {
@@ -596,8 +600,9 @@ function extractExecutables(tokens, depth = 0) {
             .replace(/^["']|["']$/g, "");
         } else if (/^-[a-zA-Z](.+)$/.test(argToken)) {
           const candidate = argToken.slice(2).replace(/^["']|["']$/g, "");
-          const candidateNormalized = path.posix
-            .normalize(candidate.replace(/\\/g, "/").toLowerCase());
+          const candidateNormalized = path.posix.normalize(
+            candidate.replace(/\\/g, "/").toLowerCase(),
+          );
           if (isPathBlacklisted(candidateNormalized)) {
             argToken = candidate;
           } else {
@@ -765,6 +770,10 @@ function isStatementMutatingGit(statement) {
           return true;
         }
 
+        // Only the long form counts as an explicit listing. `-l` means `--list` on git 2.20+,
+        // but on older git it meant `--create-reflog`, so `git branch -l <name>` created a
+        // branch. The ambiguous short form with a positional is denied (fail-safe); a bare
+        // `git branch -l` has no positional and stays allowed, as does `--list <pattern>`.
         const hasExplicitList = subArgs.some(
           (a) => a === "--list" || a.startsWith("--list="),
         );
@@ -859,7 +868,11 @@ function isPathBlacklisted(target) {
     return true;
   }
 
-  if (/(?:^|\/)id_(?:rsa|dsa|ecdsa|ed25519)(?:$|[._-])/.test(path.basename(canonicalTarget))) {
+  if (
+    /(?:^|\/)id_(?:rsa|dsa|ecdsa|ed25519)(?:$|[._-])/.test(
+      path.basename(canonicalTarget),
+    )
+  ) {
     return true;
   }
 
@@ -917,12 +930,15 @@ function evaluateRules(tool_name, tool_input) {
         continue;
       }
       if (!inSingleQuote) {
-        if (char === "`") return "deny";
+        if (char === "`") {
+          return "deny";
+        }
         if (
           (char === "$" || char === "<" || char === ">") &&
           cmdStr[i + 1] === "("
-        )
+        ) {
           return "deny";
+        }
       }
     }
   }
@@ -1063,7 +1079,25 @@ async function main() {
   process.exit(0);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+/**
+ * Returns true when this module is the process entry point. Compares real
+ * paths so the guard also holds when invoked through a symlink (e.g. .agents/).
+ */
+function isMainModule() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return (
+      fs.realpathSync(path.resolve(process.argv[1])) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   main().catch(() => {
     // Fail-open on unexpected crash to avoid locking developer workflow
     outputResult({ decision: "allow" });

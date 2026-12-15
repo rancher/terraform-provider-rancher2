@@ -151,7 +151,7 @@ resource "random_password" "admin_password" {
 
 module "rancher" {
   source  = "rancher/aws/rancher2"
-  version = "3.1.5"
+  version = "4.0.0"
   # project
   identifier   = local.identifier
   owner        = local.owner
@@ -164,10 +164,8 @@ module "rancher" {
   username = local.username
   admin_ip = local.runner_ip
   # rke2
-  rke2_version    = local.rke2_version
-  local_file_path = local.local_file_path
-  # use tar install method for RKE2 if you want Rancher to manage upgrades
-  install_method     = "tar" # this installs RKE using the tar method, but it isn't an air-gapped install, Rancher install still uses public helm chart
+  rke2_version       = local.rke2_version
+  local_file_path    = local.local_file_path
   cni                = "canal"
   node_configuration = local.node_configuration
   # rancher

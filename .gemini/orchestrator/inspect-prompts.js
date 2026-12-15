@@ -8,7 +8,11 @@ import {
   DEFAULT_IMPLEMENTER_INSTRUCTIONS,
   DEFAULT_REVIEWER_INSTRUCTIONS,
 } from "./lib/ralph-loop.js";
-import { getRepoRoot, loadWorkspaceSkillsContext } from "./lib/utils.js";
+import {
+  getGeminiTmpDir,
+  getRepoRoot,
+  loadWorkspaceSkillsContext,
+} from "./lib/utils.js";
 
 function hash(text) {
   return crypto
@@ -97,7 +101,7 @@ async function main() {
   );
 
   // Dump prompt contents to temporary snapshot
-  const tmpDir = path.join(repoRoot, ".gemini/tmp");
+  const tmpDir = getGeminiTmpDir(repoRoot);
   await fs.mkdir(tmpDir, { recursive: true });
   const dumpFile = path.join(tmpDir, "dumped-system-prompt.md");
   await fs.writeFile(dumpFile, interactivePrompt, "utf8");

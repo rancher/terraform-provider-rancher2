@@ -15,6 +15,7 @@ import {
   TurnTracker,
 } from "./turn-accounting.js";
 import {
+  getGeminiTmpDir,
   getRepoRoot,
   loadWorkspaceSkillsContext,
   renderProseCard,
@@ -254,7 +255,7 @@ export async function initializeAgentRunner() {
   }
   initPromise = (async () => {
     repoRoot = await getRepoRoot();
-    const logDir = path.join(repoRoot, ".gemini", "tmp");
+    const logDir = getGeminiTmpDir(repoRoot);
     await fsPromises.mkdir(logDir, { recursive: true });
     const logPath = path.join(logDir, "orchestrator.log");
     logStream = fs.createWriteStream(logPath, { flags: "a" });

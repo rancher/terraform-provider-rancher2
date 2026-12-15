@@ -5,15 +5,25 @@ import (
 	"log"
 	"maps"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/helper/validation"
 	managementClient "github.com/rancher/rancher/pkg/client/generated/management/v3"
 	corev1 "k8s.io/api/core/v1"
 )
 
 const oidcSecretsNamespace = "cattle-oidc-client-secrets"
+
+// These match the defaults in the OIDCClient CRD. They are applied here
+// because Rancher's API writes an explicit zero for an omitted value, which
+// the CRD's minimum of 1 then rejects (the CRD defaults don't apply).
+const (
+	defaultOIDCTokenExpirationSeconds        = 3600
+	defaultOIDCRefreshTokenExpirationSeconds = 86400
+)
 
 func resourceRancher2OIDCClient() *schema.Resource {
 	return &schema.Resource{
@@ -37,16 +47,18 @@ func resourceRancher2OIDCClient() *schema.Resource {
 func oidcClientFields() map[string]*schema.Schema {
 	s := map[string]*schema.Schema{
 		"token_expiration_seconds": {
-			Type:        schema.TypeInt,
-			Optional:    true,
-			Computed:    true,
-			Description: "The duration (in seconds) before an access token and ID token expire.",
+			Type:         schema.TypeInt,
+			Optional:     true,
+			Default:      defaultOIDCTokenExpirationSeconds,
+			ValidateFunc: validation.IntAtLeast(1),
+			Description:  "The duration (in seconds) before an access token and ID token expire.",
 		},
 		"refresh_token_expiration_seconds": {
-			Type:        schema.TypeInt,
-			Optional:    true,
-			Computed:    true,
-			Description: "The duration (in seconds) a refresh token remains valid before it expires.",
+			Type:         schema.TypeInt,
+			Optional:     true,
+			Default:      defaultOIDCRefreshTokenExpirationSeconds,
+			ValidateFunc: validation.IntAtLeast(1),
+			Description:  "The duration (in seconds) a refresh token remains valid before it expires.",
 		},
 		"redirect_uris": {
 			Description: "List of allowed redirect_uris for this client.",
@@ -128,7 +140,7 @@ func oidcClientStateRefreshFunc(client *managementClient.Client, clientID string
 			return nil, "reading client", fmt.Errorf("reading OIDC Client %s: %w", clientID, err)
 		}
 
-		if oidcClient.Status.ClientSecrets == nil || len(oidcClient.Status.ClientSecrets) == 0 {
+		if len(oidcClient.Status.ClientSecrets) == 0 {
 			return oidcClient, "pending", nil
 		}
 
@@ -265,12 +277,18 @@ func validateRedirectURI(val any, key string) (warnings []string, errs []error) 
 		return
 	}
 	u, err := url.Parse(v)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" {
 		errs = append(errs, fmt.Errorf("%q must be a valid absolute URL with scheme and host, got: %q", key, v))
 		return
 	}
 	if u.Fragment != "" {
 		errs = append(errs, fmt.Errorf("%q must not contain a fragment, got: %q", key, v))
+		return
+	}
+	// RFC 8252 §7.1: private-use URI schemes (e.g. com.example.app:/path) have no host.
+	// RFC 8252 §8.4: schemes without a period must be rejected.
+	if u.Host == "" && !strings.Contains(u.Scheme, ".") {
+		errs = append(errs, fmt.Errorf("%q must be a valid absolute URL with scheme and host, got: %q", key, v))
 	}
 	return
 }

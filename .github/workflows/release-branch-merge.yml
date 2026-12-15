@@ -1,11 +1,18 @@
 name: Release Branch Merge
 
+# Called by release-please.yml before the RC release so rc-notify finds the
+# merged issue. workflow_dispatch remains for manual reruns.
 on:
-  workflow_run:
-    workflows: ["Release", "Release Please"]
-    types: [completed]
-    branches:
-      - "release/v*"
+  workflow_call:
+    inputs:
+      branch:
+        description: "Release branch to process (e.g. release/v15)"
+        required: true
+        type: string
+      sha:
+        description: "Merge commit SHA to process"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       branch:
@@ -19,14 +26,14 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.inputs.branch || github.event.workflow_run.head_branch || github.ref }}
-  cancel-in-progress: false
-
 jobs:
   label:
     name: "Label Related Issue"
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # Job-level group with a fixed prefix: under workflow_call, github.workflow
+    # resolves to the caller's workflow name.
+    concurrency:
+      group: release-branch-merge-${{ inputs.branch }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -60,8 +67,8 @@ jobs:
         env:
           GITHUB_ISSUES_TOKEN: ${{ env.GITHUB_ISSUES_TOKEN }}
           SCRIPT_MODE: merge-label
-          SHA: ${{ github.event.inputs.sha || github.event.workflow_run.head_sha }}
-          BRANCH: ${{ github.event.inputs.branch || github.event.workflow_run.head_branch }}
+          SHA: ${{ inputs.sha }}
+          BRANCH: ${{ inputs.branch }}
         with:
           github-token: ${{ env.GITHUB_ISSUES_TOKEN }}
           script: |

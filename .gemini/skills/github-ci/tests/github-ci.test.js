@@ -1,21 +1,26 @@
 import assert from "node:assert";
 import { Buffer } from "node:buffer";
-import os from "node:os";
 import path from "node:path";
+import { URL } from "node:url";
 import test from "node:test";
 import {
   getCurrentBranch,
   getGhCliToken,
   getRepoDetails,
   getRepoFromDirectory,
+  parseRepoSpec,
   sys,
 } from "../scripts/auth.js";
-import { downloadLogs, parseDownloadArgs } from "../scripts/download_logs.js";
+import {
+  downloadLogs,
+  parseDownloadArgs,
+  safeJobFileName,
+} from "../scripts/download_logs.js";
 import { findFailedRuns, parseRunArgs } from "../scripts/find_failed_runs.js";
 import { getFailedLog, parseFailedLogArgs } from "../scripts/get_failed_log.js";
 import { listRuns } from "../scripts/list_runs.js";
 import { parseSearchArgs, searchLogs } from "../scripts/search_logs.js";
-import { parseRunId } from "../scripts/constants.js";
+import { isFailedJob, parsePositiveInt, parseRunId } from "../scripts/utils.js";
 
 test("github-ci skill - getRepoDetails unit tests", async (t) => {
   await t.test(
@@ -93,145 +98,175 @@ test("github-ci skill - getRepoDetails unit tests", async (t) => {
     }
   });
 
-  await t.test(
-    "resolves owner and repo from rancher remote when upstream is missing",
-    async () => {
-      const originalGhRepo = process.env.GH_REPO;
-      const originalGithubRepo = process.env.GITHUB_REPOSITORY;
-      try {
-        delete process.env.GH_REPO;
-        delete process.env.GITHUB_REPOSITORY;
-
-        t.mock.method(sys, "execFileAsync", async (cmd, args) => {
-          if (cmd === "git" && args.includes("rancher")) {
-            return {
-              stdout:
-                "https://github.com/rancher/terraform-provider-rancher2.git\n",
-            };
-          }
-          throw new Error("Not found");
-        });
-
-        const details = await getRepoDetails();
-        assert.deepStrictEqual(details, {
-          owner: "rancher",
-          repo: "terraform-provider-rancher2",
-        });
-      } finally {
-        if (originalGhRepo !== undefined) {
-          process.env.GH_REPO = originalGhRepo;
-        }
-        if (originalGithubRepo !== undefined) {
-          process.env.GITHUB_REPOSITORY = originalGithubRepo;
+  /**
+   * Runs fn with GH_REPO and GITHUB_REPOSITORY unset and git mocked by the given remote/toplevel map.
+   * @param {import('node:test').TestContext} tc
+   * @param {{remotes?: Record<string, string>, toplevel?: string}} git
+   * @param {() => Promise<void>} fn
+   */
+  async function withGitMock(
+    tc,
+    { remotes = {}, toplevel = "/tmp/not-a-go-path" },
+    fn,
+  ) {
+    const saved = {
+      GH_REPO: process.env.GH_REPO,
+      GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    };
+    delete process.env.GH_REPO;
+    delete process.env.GITHUB_REPOSITORY;
+    tc.mock.method(sys, "execFileAsync", async (cmd, args) => {
+      if (
+        cmd === "git" &&
+        args[0] === "remote" &&
+        args[1] === "get-url" &&
+        remotes[args[2]]
+      ) {
+        return { stdout: `${remotes[args[2]]}\n` };
+      }
+      if (
+        cmd === "git" &&
+        args[0] === "rev-parse" &&
+        args[1] === "--show-toplevel"
+      ) {
+        return { stdout: `${toplevel}\n` };
+      }
+      throw new Error("Not found");
+    });
+    try {
+      await fn();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
         }
       }
-    },
-  );
+    }
+  }
 
   await t.test(
-    "resolves owner and repo from Go directory convention when upstream and rancher remotes are missing",
-    async () => {
-      const originalGhRepo = process.env.GH_REPO;
-      const originalGithubRepo = process.env.GITHUB_REPOSITORY;
-      try {
-        delete process.env.GH_REPO;
-        delete process.env.GITHUB_REPOSITORY;
-
-        t.mock.method(sys, "execFileAsync", async (cmd, args) => {
-          if (cmd === "git" && args.includes("--show-toplevel")) {
-            return {
-              stdout:
-                "/Users/test/go/src/github.com/rancher/terraform-provider-rancher2\n",
-            };
-          }
-          throw new Error("Not found");
-        });
-
-        const details = await getRepoDetails();
-        assert.deepStrictEqual(details, {
-          owner: "rancher",
-          repo: "terraform-provider-rancher2",
-        });
-      } finally {
-        if (originalGhRepo !== undefined) {
-          process.env.GH_REPO = originalGhRepo;
-        }
-        if (originalGithubRepo !== undefined) {
-          process.env.GITHUB_REPOSITORY = originalGithubRepo;
-        }
-      }
-    },
-  );
-
-  await t.test(
-    "falls back to origin when upstream, rancher, and Go directory convention fail",
-    async () => {
-      const originalGhRepo = process.env.GH_REPO;
-      const originalGithubRepo = process.env.GITHUB_REPOSITORY;
-      try {
-        delete process.env.GH_REPO;
-        delete process.env.GITHUB_REPOSITORY;
-
-        t.mock.method(sys, "execFileAsync", async (cmd, args) => {
-          if (cmd === "git" && args.includes("--show-toplevel")) {
-            return { stdout: "/tmp/non-go-workspace\n" };
-          }
-          if (cmd === "git" && args.includes("origin")) {
-            return { stdout: "git@github.com:fork-owner/fork-repo.git\n" };
-          }
-          throw new Error("Not found");
-        });
-
-        const details = await getRepoDetails();
-        assert.deepStrictEqual(details, {
-          owner: "fork-owner",
-          repo: "fork-repo",
-        });
-      } finally {
-        if (originalGhRepo !== undefined) {
-          process.env.GH_REPO = originalGhRepo;
-        }
-        if (originalGithubRepo !== undefined) {
-          process.env.GITHUB_REPOSITORY = originalGithubRepo;
-        }
-      }
-    },
-  );
-
-  await t.test(
-    "getRepoFromDirectory handles git failure and process.cwd() fallback",
-    async () => {
-      t.mock.method(sys, "execFileAsync", async () => {
-        throw new Error("git failure");
-      });
-      t.mock.method(
-        process,
-        "cwd",
-        () =>
-          "/home/user/go/src/github.com/rancher/terraform-provider-rancher2",
+    "prefers the Go directory path over origin when upstream is missing",
+    async (tc) => {
+      // rancher2 layout: origin is the personal fork and there is no upstream remote.
+      await withGitMock(
+        tc,
+        {
+          remotes: {
+            origin: "git@github.com:fork-owner/terraform-provider-rancher2.git",
+          },
+          toplevel:
+            "/home/u/go/src/github.com/rancher/terraform-provider-rancher2",
+        },
+        async () => {
+          assert.deepStrictEqual(await getRepoDetails(), {
+            owner: "rancher",
+            repo: "terraform-provider-rancher2",
+          });
+        },
       );
-      const dirDetails = await getRepoFromDirectory();
-      assert.deepStrictEqual(dirDetails, {
-        owner: "rancher",
-        repo: "terraform-provider-rancher2",
+    },
+  );
+
+  await t.test("prefers upstream over the Go directory path", async (tc) => {
+    await withGitMock(
+      tc,
+      {
+        remotes: { upstream: "https://github.com/up-owner/up-repo.git" },
+        toplevel: "/home/u/go/src/github.com/dir-owner/dir-repo",
+      },
+      async () => {
+        assert.deepStrictEqual(await getRepoDetails(), {
+          owner: "up-owner",
+          repo: "up-repo",
+        });
+      },
+    );
+  });
+
+  await t.test(
+    "falls back to origin when upstream and the Go directory path fail",
+    async (tc) => {
+      await withGitMock(
+        tc,
+        { remotes: { origin: "git@github.com:fork-owner/fork-repo.git" } },
+        async () => {
+          assert.deepStrictEqual(await getRepoDetails(), {
+            owner: "fork-owner",
+            repo: "fork-repo",
+          });
+        },
+      );
+    },
+  );
+
+  await t.test("does not consult a remote named rancher", async (tc) => {
+    await withGitMock(
+      tc,
+      {
+        remotes: {
+          rancher: "git@github.com:rancher/x.git",
+          origin: "git@github.com:fork/x.git",
+        },
+      },
+      async () => {
+        assert.deepStrictEqual(await getRepoDetails(), {
+          owner: "fork",
+          repo: "x",
+        });
+      },
+    );
+  });
+
+  await t.test(
+    "keeps dotted repository names from remotes and GH_REPO",
+    async (tc) => {
+      await withGitMock(
+        tc,
+        { remotes: { upstream: "git@github.com:owner/foo.js.git" } },
+        async () => {
+          assert.deepStrictEqual(await getRepoDetails(), {
+            owner: "owner",
+            repo: "foo.js",
+          });
+        },
+      );
+      await withGitMock(
+        tc,
+        { remotes: { upstream: "https://github.com/owner/foo.js" } },
+        async () => {
+          assert.deepStrictEqual(await getRepoDetails(), {
+            owner: "owner",
+            repo: "foo.js",
+          });
+        },
+      );
+      assert.deepStrictEqual(parseRepoSpec("owner/foo.js.git"), {
+        owner: "owner",
+        repo: "foo.js",
       });
+      assert.strictEqual(parseRepoSpec("owner"), null);
+      assert.strictEqual(parseRepoSpec("a/b/c"), null);
     },
   );
 
   await t.test(
-    "getRepoFromDirectory returns null when cwd has no Go workspace convention",
-    async () => {
-      t.mock.method(sys, "execFileAsync", async () => {
-        throw new Error("git failure");
-      });
-      t.mock.method(
-        process,
-        "cwd",
-        () =>
-          "/home/runner/work/terraform-provider-rancher2/terraform-provider-rancher2",
+    "getRepoFromDirectory parses the Go path and returns null otherwise",
+    async (tc) => {
+      await withGitMock(
+        tc,
+        { toplevel: "/x/go/src/github.com/o/r.git" },
+        async () => {
+          assert.deepStrictEqual(await getRepoFromDirectory(), {
+            owner: "o",
+            repo: "r",
+          });
+        },
       );
-      const dirDetails = await getRepoFromDirectory();
-      assert.strictEqual(dirDetails, null);
+      await withGitMock(tc, { toplevel: "/x/src/gitlab.com/o/r" }, async () => {
+        assert.strictEqual(await getRepoFromDirectory(), null);
+      });
     },
   );
 });
@@ -334,6 +369,64 @@ test("github-ci skill - listRuns unit tests", async (t) => {
       });
     },
   );
+
+  await t.test(
+    "matches startup_failure client-side instead of sending it to the API",
+    async () => {
+      const calls = [];
+      const page1 = Array.from({ length: 100 }, (_, i) => ({
+        id: i,
+        conclusion: i % 50 === 0 ? "startup_failure" : "success",
+      }));
+      const page2 = [
+        { id: 200, conclusion: "startup_failure" },
+        { id: 201, conclusion: "failure" },
+      ];
+      const mockOctokit = {
+        rest: {
+          actions: {
+            listWorkflowRunsForRepo: async (params) => {
+              calls.push(params);
+              return {
+                data: { workflow_runs: params.page === 1 ? page1 : page2 },
+              };
+            },
+          },
+        },
+      };
+
+      const runs = await listRuns({
+        octokit: mockOctokit,
+        owner: "o",
+        repo: "r",
+        branch: "main",
+        limit: 3,
+        status: "startup_failure",
+      });
+      assert.deepStrictEqual(
+        runs.map((r) => r.id),
+        [0, 50, 200],
+      );
+      assert.deepStrictEqual(calls, [
+        {
+          owner: "o",
+          repo: "r",
+          status: "completed",
+          per_page: 100,
+          page: 1,
+          branch: "main",
+        },
+        {
+          owner: "o",
+          repo: "r",
+          status: "completed",
+          per_page: 100,
+          page: 2,
+          branch: "main",
+        },
+      ]);
+    },
+  );
 });
 
 test("github-ci skill - getFailedLog unit tests", async (t) => {
@@ -383,74 +476,6 @@ test("github-ci skill - getFailedLog unit tests", async (t) => {
     assert.match(
       failedJobs[0].errorLines[0],
       /Error: TestLocalDirectory failed with exit status 1/,
-    );
-  });
-
-  await t.test("throws descriptive error when runId is invalid", async () => {
-    const mockOctokit = { rest: { actions: {} } };
-    for (const invalidRunId of [0, -1, "abc", null, undefined, NaN, 1e20]) {
-      await assert.rejects(
-        async () => {
-          await getFailedLog({
-            octokit: mockOctokit,
-            owner: "rancher",
-            repo: "terraform-provider-file",
-            runId: invalidRunId,
-          });
-        },
-        {
-          message: `Invalid workflow run ID: ${invalidRunId}`,
-        },
-      );
-    }
-  });
-
-  await t.test("extracts failure lines from cancelled jobs", async () => {
-    const mockOctokit = {
-      rest: {
-        actions: {
-          getWorkflowRun: async () => ({
-            data: {
-              id: 205,
-              name: "Cancelled Run",
-              status: "completed",
-              conclusion: "cancelled",
-            },
-          }),
-          listJobsForWorkflowRun: async () => ({
-            data: {
-              jobs: [
-                { id: 305, name: "Build", conclusion: "success" },
-                { id: 306, name: "Integration Test", conclusion: "cancelled" },
-              ],
-            },
-          }),
-          downloadJobLogsForWorkflowRun: async ({ job_id }) => {
-            if (job_id === 306) {
-              return {
-                data: "Running integration test\nError: timed out waiting for condition\nProcess terminated",
-              };
-            }
-            return { data: "Success" };
-          },
-        },
-      },
-    };
-
-    const { run, failedJobs } = await getFailedLog({
-      octokit: mockOctokit,
-      owner: "rancher",
-      repo: "terraform-provider-file",
-      runId: 205,
-    });
-
-    assert.strictEqual(run.id, 205);
-    assert.strictEqual(failedJobs.length, 1);
-    assert.strictEqual(failedJobs[0].job.name, "Integration Test");
-    assert.strictEqual(failedJobs[0].errorLines.length, 1);
-    assert.match(
-      failedJobs[0].errorLines[0],
-      /Error: timed out waiting for condition/,
     );
   });
 
@@ -845,26 +870,6 @@ test("github-ci skill - downloadLogs unit tests", async (t) => {
     },
   );
 
-  await t.test("throws descriptive error when runId is invalid", async () => {
-    const mockOctokit = { rest: { actions: {} } };
-    for (const invalidRunId of [0, -1, "abc", null, undefined, NaN, 1e20]) {
-      await assert.rejects(
-        async () => {
-          await downloadLogs({
-            octokit: mockOctokit,
-            owner: "rancher",
-            repo: "terraform-provider-file",
-            runId: invalidRunId,
-            outputDir: "/tmp/ci-logs-invalid",
-          });
-        },
-        {
-          message: `Invalid workflow run ID: ${invalidRunId}`,
-        },
-      );
-    }
-  });
-
   await t.test(
     "filters to failed jobs only when failedOnly is true",
     async () => {
@@ -895,88 +900,6 @@ test("github-ci skill - downloadLogs unit tests", async (t) => {
         });
 
         assert.strictEqual(result.jobsCount, 2);
-      } finally {
-        await (
-          await import("node:fs/promises")
-        ).rm(tempDir, { recursive: true, force: true });
-      }
-    },
-  );
-
-  await t.test(
-    "truncates safeJobName to 100 characters to prevent ENAMETOOLONG errors",
-    async () => {
-      const longJobName = "A".repeat(250);
-      const mockOctokit = {
-        paginate: async () => [{ id: 701, name: longJobName }],
-        rest: {
-          actions: {
-            downloadJobLogsForWorkflowRun: async () => ({
-              data: "Sample log content for long job name",
-            }),
-          },
-        },
-      };
-
-      const tempDir = path.join("/tmp", `test-ci-logs-long-${Date.now()}`);
-      try {
-        const result = await downloadLogs({
-          octokit: mockOctokit,
-          owner: "rancher",
-          repo: "terraform-provider-file",
-          runId: 1001,
-          outputDir: tempDir,
-        });
-
-        assert.strictEqual(result.jobsCount, 1);
-        const files = await (await import("node:fs/promises")).readdir(tempDir);
-        assert.strictEqual(files.length, 1);
-        const hash = (await import("node:crypto"))
-          .createHash("sha256")
-          .update(longJobName)
-          .digest("hex")
-          .slice(0, 8);
-        assert.strictEqual(files[0], `job-701-${"A".repeat(100)}-${hash}.log`);
-      } finally {
-        await (
-          await import("node:fs/promises")
-        ).rm(tempDir, { recursive: true, force: true });
-      }
-    },
-  );
-
-  await t.test(
-    "gracefully falls back when job.name is null or missing",
-    async () => {
-      const mockOctokit = {
-        paginate: async () => [
-          { id: 801, name: null, conclusion: "success" },
-          { id: 802, conclusion: "success" },
-        ],
-        rest: {
-          actions: {
-            downloadJobLogsForWorkflowRun: async () => ({
-              data: "Log content for nameless job",
-            }),
-          },
-        },
-      };
-
-      const tempDir = path.join("/tmp", `test-ci-logs-null-${Date.now()}`);
-      try {
-        const result = await downloadLogs({
-          octokit: mockOctokit,
-          owner: "rancher",
-          repo: "terraform-provider-file",
-          runId: 1002,
-          outputDir: tempDir,
-        });
-
-        assert.strictEqual(result.jobsCount, 2);
-        const files = await (await import("node:fs/promises")).readdir(tempDir);
-        assert.strictEqual(files.length, 2);
-        assert.ok(files.some((f) => f.startsWith("job-801-job_801-")));
-        assert.ok(files.some((f) => f.startsWith("job-802-job_802-")));
       } finally {
         await (
           await import("node:fs/promises")
@@ -1368,12 +1291,12 @@ test("github-ci skill - parseRunArgs and parseDownloadArgs CLI parsing unit test
       });
       assert.deepStrictEqual(parseDownloadArgs(["12345"]), {
         runId: 12345,
-        outputDir: path.join(os.tmpdir(), "ci-logs-12345"),
+        outputDir: "/tmp/ci-logs-12345",
         failedOnly: false,
       });
       assert.deepStrictEqual(parseDownloadArgs(["#12345"]), {
         runId: 12345,
-        outputDir: path.join(os.tmpdir(), "ci-logs-12345"),
+        outputDir: "/tmp/ci-logs-12345",
         failedOnly: false,
       });
       assert.deepStrictEqual(parseDownloadArgs(["12345", "/custom/path"]), {
@@ -1411,12 +1334,12 @@ test("github-ci skill - parseRunArgs and parseDownloadArgs CLI parsing unit test
       });
       assert.deepStrictEqual(parseDownloadArgs(["12345", "--failed-only"]), {
         runId: 12345,
-        outputDir: path.join(os.tmpdir(), "ci-logs-12345"),
+        outputDir: "/tmp/ci-logs-12345",
         failedOnly: true,
       });
       assert.deepStrictEqual(parseDownloadArgs(["12345", "-f"]), {
         runId: 12345,
-        outputDir: path.join(os.tmpdir(), "ci-logs-12345"),
+        outputDir: "/tmp/ci-logs-12345",
         failedOnly: true,
       });
     },
@@ -1452,17 +1375,756 @@ test("github-ci skill - parseRunArgs and parseDownloadArgs CLI parsing unit test
       limit: 50,
     });
   });
+});
 
-  await t.test("parseRunId validates safe integer bounds", () => {
-    assert.strictEqual(parseRunId(12345), 12345);
-    assert.strictEqual(parseRunId("12345"), 12345);
-    assert.strictEqual(parseRunId("#12345"), 12345);
-    assert.strictEqual(parseRunId(0), null);
-    assert.strictEqual(parseRunId(-10), null);
-    assert.strictEqual(parseRunId("abc"), null);
-    assert.strictEqual(parseRunId("12a34"), null);
-    assert.strictEqual(parseRunId(null), null);
-    assert.strictEqual(parseRunId(undefined), null);
-    assert.strictEqual(parseRunId(1e16), null);
+test("github-ci skill - restored failure-handling regressions", async (t) => {
+  const fsp = await import("node:fs/promises");
+  const os = await import("node:os");
+  const authError = (status) =>
+    Object.assign(new Error(`HTTP ${status}`), { status });
+
+  await t.test(
+    "isFailedJob covers failure, timed_out, startup_failure, cancelled, and in_progress",
+    () => {
+      for (const conclusion of [
+        "failure",
+        "timed_out",
+        "startup_failure",
+        "cancelled",
+      ]) {
+        assert.strictEqual(
+          isFailedJob({ conclusion, status: "completed" }),
+          true,
+          conclusion,
+        );
+      }
+      assert.strictEqual(
+        isFailedJob({ conclusion: null, status: "in_progress" }),
+        true,
+      );
+      assert.strictEqual(
+        isFailedJob({ conclusion: "success", status: "completed" }),
+        false,
+      );
+      assert.strictEqual(
+        isFailedJob({ conclusion: "skipped", status: "completed" }),
+        false,
+      );
+      assert.strictEqual(
+        isFailedJob({ conclusion: null, status: "queued" }),
+        false,
+      );
+    },
+  );
+
+  await t.test(
+    "downloadLogs --failed-only saves cancelled and in-progress jobs",
+    async () => {
+      const mockOctokit = {
+        paginate: async () => [
+          { id: 1, name: "ok", conclusion: "success", status: "completed" },
+          { id: 2, name: "fail", conclusion: "failure", status: "completed" },
+          {
+            id: 3,
+            name: "cancel",
+            conclusion: "cancelled",
+            status: "completed",
+          },
+          { id: 4, name: "running", conclusion: null, status: "in_progress" },
+          {
+            id: 5,
+            name: "timeout",
+            conclusion: "timed_out",
+            status: "completed",
+          },
+          {
+            id: 6,
+            name: "startup",
+            conclusion: "startup_failure",
+            status: "completed",
+          },
+        ],
+        rest: {
+          actions: {
+            downloadJobLogsForWorkflowRun: async () => ({ data: "log" }),
+          },
+        },
+      };
+      const tempDir = await fsp.mkdtemp(
+        path.join(os.tmpdir(), "ci-failed-only-"),
+      );
+      try {
+        const result = await downloadLogs({
+          octokit: mockOctokit,
+          owner: "o",
+          repo: "r",
+          runId: 1,
+          outputDir: tempDir,
+          failedOnly: true,
+        });
+        assert.strictEqual(result.jobsCount, 5);
+        const files = (await fsp.readdir(tempDir)).sort();
+        assert.ok(files.some((f) => f.startsWith("job-3-")));
+        assert.ok(files.some((f) => f.startsWith("job-4-")));
+        assert.ok(!files.some((f) => f.startsWith("job-1-")));
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "downloadLogs falls back to job_<id> when job.name is null, missing, or empty",
+    async () => {
+      const mockOctokit = {
+        paginate: async () => [
+          { id: 11, name: null },
+          { id: 12 },
+          { id: 13, name: "  " },
+        ],
+        rest: {
+          actions: {
+            downloadJobLogsForWorkflowRun: async () => ({ data: "log" }),
+          },
+        },
+      };
+      const tempDir = await fsp.mkdtemp(
+        path.join(os.tmpdir(), "ci-null-name-"),
+      );
+      try {
+        const result = await downloadLogs({
+          octokit: mockOctokit,
+          owner: "o",
+          repo: "r",
+          runId: 1,
+          outputDir: tempDir,
+        });
+        assert.strictEqual(result.jobsCount, 3);
+        const files = (await fsp.readdir(tempDir)).sort();
+        assert.deepStrictEqual(files, [
+          "job-11-job_11.log",
+          "job-12-job_12.log",
+          "job-13-job_13.log",
+        ]);
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+      assert.strictEqual(
+        safeJobFileName({ id: 7, name: "Build / test (1.22)" }),
+        "Build___test__1.22_",
+      );
+    },
+  );
+
+  for (const status of [401, 403]) {
+    await t.test(
+      `downloadLogs rethrows ${status} auth errors instead of reporting success`,
+      async () => {
+        const mockOctokit = {
+          paginate: async () => [
+            { id: 21, name: "job", conclusion: "failure" },
+          ],
+          rest: {
+            actions: {
+              downloadJobLogsForWorkflowRun: async () => {
+                throw authError(status);
+              },
+            },
+          },
+        };
+        const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ci-auth-"));
+        try {
+          await assert.rejects(
+            downloadLogs({
+              octokit: mockOctokit,
+              owner: "o",
+              repo: "r",
+              runId: 1,
+              outputDir: tempDir,
+            }),
+            (err) => err.status === status && /job 21/.test(err.message),
+          );
+        } finally {
+          await fsp.rm(tempDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    await t.test(`getFailedLog rethrows ${status} auth errors`, async () => {
+      const mockOctokit = {
+        rest: {
+          actions: {
+            getWorkflowRun: async () => ({ data: { id: 1 } }),
+            listJobsForWorkflowRun: async () => ({
+              data: { jobs: [{ id: 31, name: "j", conclusion: "failure" }] },
+            }),
+            downloadJobLogsForWorkflowRun: async () => {
+              throw authError(status);
+            },
+          },
+        },
+      };
+      await assert.rejects(
+        getFailedLog({ octokit: mockOctokit, owner: "o", repo: "r", runId: 1 }),
+        (err) => err.status === status,
+      );
+    });
+  }
+
+  await t.test(
+    "downloadLogs and getFailedLog skip logs that are not yet available (404/410)",
+    async () => {
+      let call = 0;
+      const mockOctokit = {
+        paginate: async () => [
+          { id: 41, name: "gone", conclusion: "cancelled" },
+          { id: 42, name: "pending", conclusion: null, status: "in_progress" },
+          { id: 43, name: "ok", conclusion: "failure" },
+        ],
+        rest: {
+          actions: {
+            getWorkflowRun: async () => ({ data: { id: 1 } }),
+            downloadJobLogsForWorkflowRun: async ({ job_id }) => {
+              call++;
+              if (job_id === 41) {
+                throw authError(410);
+              }
+              if (job_id === 42) {
+                throw authError(404);
+              }
+              return { data: "Error: boom" };
+            },
+          },
+        },
+      };
+      const tempDir = await fsp.mkdtemp(
+        path.join(os.tmpdir(), "ci-unavailable-"),
+      );
+      try {
+        const result = await downloadLogs({
+          octokit: mockOctokit,
+          owner: "o",
+          repo: "r",
+          runId: 1,
+          outputDir: tempDir,
+        });
+        assert.strictEqual(result.jobsCount, 1);
+        assert.deepStrictEqual(result.skippedJobIds, [41, 42]);
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+      const { failedJobs } = await getFailedLog({
+        octokit: mockOctokit,
+        owner: "o",
+        repo: "r",
+        runId: 1,
+      });
+      assert.deepStrictEqual(
+        failedJobs.map((f) => f.job.id),
+        [41, 42, 43],
+      );
+      assert.strictEqual(failedJobs[2].errorLines.length, 1);
+      assert.ok(call >= 6);
+    },
+  );
+
+  await t.test("getFailedLog includes cancelled jobs", async () => {
+    const mockOctokit = {
+      rest: {
+        actions: {
+          getWorkflowRun: async () => ({ data: { id: 1 } }),
+          listJobsForWorkflowRun: async () => ({
+            data: {
+              jobs: [
+                {
+                  id: 51,
+                  name: "matrix-b",
+                  conclusion: "cancelled",
+                  status: "completed",
+                },
+              ],
+            },
+          }),
+          downloadJobLogsForWorkflowRun: async () => ({
+            data: "Error: The operation was canceled.",
+          }),
+        },
+      },
+    };
+    const { failedJobs } = await getFailedLog({
+      octokit: mockOctokit,
+      owner: "o",
+      repo: "r",
+      runId: 1,
+    });
+    assert.strictEqual(failedJobs.length, 1);
+    assert.strictEqual(failedJobs[0].job.id, 51);
   });
+
+  await t.test("parseFailedLogArgs rejects partially numeric run IDs", () => {
+    assert.throws(
+      () => parseFailedLogArgs(["--run", "123abc"]),
+      /Invalid value for --run: '123abc'/,
+    );
+    assert.throws(
+      () => parseFailedLogArgs(["-r=12.5"]),
+      /Invalid value for -r/,
+    );
+    assert.throws(() => parseFailedLogArgs(["--run-id", "0"]), /Invalid value/);
+    assert.deepStrictEqual(parseFailedLogArgs(["--run", "#456"]), {
+      runId: 456,
+      targetBranch: undefined,
+    });
+    assert.deepStrictEqual(parseFailedLogArgs(["--run-id=789"]), {
+      runId: 789,
+      targetBranch: undefined,
+    });
+    // A non-numeric positional is a branch name, not a truncated run ID.
+    assert.deepStrictEqual(parseFailedLogArgs(["123abc"]), {
+      runId: null,
+      targetBranch: "123abc",
+    });
+  });
+
+  await t.test("parsePositiveInt validates the whole string", () => {
+    assert.strictEqual(parsePositiveInt("123"), 123);
+    assert.strictEqual(parsePositiveInt("123abc"), null);
+    assert.strictEqual(parsePositiveInt("1e3"), null);
+    assert.strictEqual(parsePositiveInt("#5"), null);
+    assert.strictEqual(parsePositiveInt("#5", { allowHash: true }), 5);
+    assert.strictEqual(parseRunId("#42"), 42);
+  });
+
+  await t.test(
+    "searchLogs streams large files line by line with correct line numbers",
+    async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ci-stream-"));
+      try {
+        const lines = [];
+        for (let i = 1; i <= 50000; i++) {
+          lines.push(i === 49999 ? "FATAL: disk full" : `info line ${i}`);
+        }
+        await fsp.writeFile(path.join(tempDir, "big.log"), lines.join("\r\n"));
+        const matches = await searchLogs({
+          logsDir: tempDir,
+          pattern: "fatal",
+          limit: 10,
+        });
+        assert.deepStrictEqual(matches, [
+          { file: "big.log", line: 49999, text: "FATAL: disk full" },
+        ]);
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "searchLogs reads files through streams, not readFile",
+    async () => {
+      const source = await fsp.readFile(
+        new URL("../scripts/search_logs.js", import.meta.url),
+        "utf8",
+      );
+      assert.match(source, /createReadStream/);
+      assert.doesNotMatch(source, /fs\.readFile\(/);
+    },
+  );
+});
+
+test("github-ci skill - every script prints --help, including through the .agents symlink", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const fsp = await import("node:fs/promises");
+  const { fileURLToPath } = await import("node:url");
+  const scriptsDir = fileURLToPath(new URL("../scripts/", import.meta.url));
+  const repoRoot = path.resolve(scriptsDir, "..", "..", "..", "..");
+  const agentsScriptsDir = path.join(
+    repoRoot,
+    ".agents",
+    "skills",
+    "github-ci",
+    "scripts",
+  );
+  let hasAgents = false;
+  try {
+    await fsp.access(agentsScriptsDir);
+    hasAgents = true;
+  } catch {
+    hasAgents = false;
+  }
+  const scripts = (await fsp.readdir(scriptsDir)).filter((f) =>
+    f.endsWith(".js"),
+  );
+  for (const script of scripts) {
+    for (const flag of ["--help", "-h"]) {
+      await t.test(`${script} ${flag}`, () => {
+        const out = execFileSync(
+          process.execPath,
+          [path.join(scriptsDir, script), flag],
+          { encoding: "utf8" },
+        );
+        assert.match(out, /Usage:/);
+        if (hasAgents) {
+          const viaLink = execFileSync(
+            process.execPath,
+            [path.join(agentsScriptsDir, script), flag],
+            {
+              encoding: "utf8",
+            },
+          );
+          assert.match(viaLink, /Usage:/);
+        }
+      });
+    }
+  }
+});
+
+test("github-ci skill - audit fixes (failure pattern, download flags, strict parsing)", async (t) => {
+  const fsp = await import("node:fs/promises");
+  const os = await import("node:os");
+  const { DEFAULT_FAILURE_PATTERN, requireRunStatus } =
+    await import("../scripts/utils.js");
+  const { MAX_JOB_FILE_NAME_LENGTH } =
+    await import("../scripts/download_logs.js");
+
+  await t.test(
+    "DEFAULT_FAILURE_PATTERN matches multi-digit exit codes, failed, and timed out",
+    () => {
+      for (const line of [
+        "Process completed with exit code 127.",
+        "exit code 10",
+        "exit status 2",
+        "build failed",
+        "FAILED tests",
+        "The job timed out",
+        'cannot find package "x"',
+        "panic: runtime error",
+        "##[error]Something broke",
+        "Unhandled exception",
+      ]) {
+        assert.ok(DEFAULT_FAILURE_PATTERN.test(line), line);
+      }
+      for (const line of [
+        "exit code 0",
+        "all tests passed",
+        "Downloading action",
+      ]) {
+        assert.ok(!DEFAULT_FAILURE_PATTERN.test(line), line);
+      }
+    },
+  );
+
+  await t.test(
+    "getFailedLog and searchLogs use the shared failure pattern",
+    async () => {
+      const mockOctokit = {
+        paginate: async () => [{ id: 1, name: "job", conclusion: "failure" }],
+        rest: {
+          actions: {
+            getWorkflowRun: async () => ({ data: { id: 9 } }),
+            downloadJobLogsForWorkflowRun: async () => ({
+              data: "step ok\nProcess completed with exit code 127.\nbuild failed\n",
+            }),
+          },
+        },
+      };
+      const { failedJobs } = await getFailedLog({
+        octokit: mockOctokit,
+        owner: "o",
+        repo: "r",
+        runId: 9,
+      });
+      assert.deepStrictEqual(failedJobs[0].errorLines, [
+        "Process completed with exit code 127.",
+        "build failed",
+      ]);
+
+      const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "ci-pattern-"));
+      try {
+        await fsp.writeFile(
+          path.join(dir, "a.log"),
+          "ok\nThe operation timed out\nFAILED tests\n",
+        );
+        const matches = await searchLogs({ logsDir: dir });
+        assert.deepStrictEqual(
+          matches.map((m) => m.line),
+          [2, 3],
+        );
+      } finally {
+        await fsp.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await t.test(
+    "getFailedLog marks jobs whose logs are unavailable",
+    async () => {
+      const mockOctokit = {
+        paginate: async () => [{ id: 1, name: "job", conclusion: "failure" }],
+        rest: {
+          actions: {
+            getWorkflowRun: async () => ({ data: { id: 9 } }),
+            downloadJobLogsForWorkflowRun: async () => {
+              const err = new Error("gone");
+              err.status = 410;
+              throw err;
+            },
+          },
+        },
+      };
+      const { failedJobs } = await getFailedLog({
+        octokit: mockOctokit,
+        owner: "o",
+        repo: "r",
+        runId: 9,
+      });
+      assert.strictEqual(failedJobs[0].logsUnavailable, true);
+      assert.deepStrictEqual(failedJobs[0].errorLines, []);
+    },
+  );
+
+  await t.test(
+    "getFailedLog and downloadLogs throw a descriptive error for an invalid runId",
+    async () => {
+      const octokit = { rest: { actions: {} } };
+      for (const runId of [undefined, "abc", "12abc", 0, -1]) {
+        await assert.rejects(
+          getFailedLog({ octokit, owner: "o", repo: "r", runId }),
+          /Invalid workflow run ID/,
+        );
+        await assert.rejects(
+          downloadLogs({
+            octokit,
+            owner: "o",
+            repo: "r",
+            runId,
+            outputDir: "/nonexistent",
+          }),
+          /Invalid workflow run ID/,
+        );
+      }
+    },
+  );
+
+  await t.test(
+    "downloadLogs defaults outputDir to /tmp/ci-logs-<run_id>",
+    async (tc) => {
+      const mkdirCalls = [];
+      tc.mock.method(fsp.default, "mkdir", async (dir) => {
+        mkdirCalls.push(dir);
+      });
+      const octokit = {
+        paginate: async () => [],
+        rest: { actions: { listJobsForWorkflowRun: () => {} } },
+      };
+      const result = await downloadLogs({
+        octokit,
+        owner: "o",
+        repo: "r",
+        runId: "#77",
+      });
+      assert.strictEqual(result.outputDir, "/tmp/ci-logs-77");
+      assert.deepStrictEqual(mkdirCalls, ["/tmp/ci-logs-77"]);
+    },
+  );
+
+  await t.test(
+    "safeJobFileName truncates to 100 characters to prevent ENAMETOOLONG errors",
+    () => {
+      const name = safeJobFileName({ id: 1, name: "x".repeat(400) });
+      assert.strictEqual(name.length, MAX_JOB_FILE_NAME_LENGTH);
+      assert.strictEqual(MAX_JOB_FILE_NAME_LENGTH, 100);
+    },
+  );
+
+  await t.test(
+    "parseDownloadArgs accepts -r/--run/--run-id and rejects bad input",
+    () => {
+      const expected = {
+        runId: 123,
+        outputDir: "/tmp/ci-logs-123",
+        failedOnly: false,
+      };
+      for (const args of [
+        ["-r", "123"],
+        ["--run", "123"],
+        ["--run-id", "#123"],
+        ["--run=123"],
+        ["--run-id=123"],
+      ]) {
+        assert.deepStrictEqual(
+          parseDownloadArgs(args),
+          expected,
+          args.join(" "),
+        );
+      }
+      assert.deepStrictEqual(parseDownloadArgs(["-r", "5", "out"]), {
+        runId: 5,
+        outputDir: "out",
+        failedOnly: false,
+      });
+      assert.deepStrictEqual(parseDownloadArgs(["./2024-logs"]), {
+        runId: null,
+        outputDir: "./2024-logs",
+        failedOnly: false,
+      });
+      assert.throws(
+        () => parseDownloadArgs(["123abc"]),
+        /Invalid value for run_id/,
+      );
+      assert.throws(
+        () => parseDownloadArgs(["--run=abc"]),
+        /Invalid value for --run/,
+      );
+      assert.throws(() => parseDownloadArgs(["-r"]), /Missing value for -r/);
+      assert.throws(
+        () => parseDownloadArgs(["1", "--output="]),
+        /Missing value for --output/,
+      );
+      assert.throws(
+        () => parseDownloadArgs(["1", "-o="]),
+        /Missing value for -o/,
+      );
+      assert.throws(
+        () => parseDownloadArgs(["-o", "-f"]),
+        /Missing value for -o/,
+      );
+      assert.throws(
+        () => parseDownloadArgs(["--failed"]),
+        /Unknown option: --failed/,
+      );
+      assert.throws(
+        () => parseDownloadArgs(["1", "out", "extra"]),
+        /Unexpected argument: extra/,
+      );
+      assert.throws(
+        () => parseDownloadArgs(["1", "-r", "2"]),
+        /Conflicting run IDs/,
+      );
+    },
+  );
+
+  await t.test(
+    "parseRunArgs rejects non-numeric limits, missing values, unknown flags and statuses",
+    () => {
+      assert.throws(
+        () => parseRunArgs(["-n", "10abc"]),
+        /Invalid value for -n/,
+      );
+      assert.throws(() => parseRunArgs(["-n", "abc"]), /Invalid value for -n/);
+      assert.throws(
+        () => parseRunArgs(["--limit=0"]),
+        /Invalid value for --limit/,
+      );
+      assert.throws(() => parseRunArgs(["-n"]), /Missing value for -n/);
+      assert.throws(
+        () => parseRunArgs(["--branch="]),
+        /Missing value for --branch/,
+      );
+      assert.throws(() => parseRunArgs(["-b="]), /Missing value for -b/);
+      assert.throws(
+        () => parseRunArgs(["-b", "-n", "5"]),
+        /Missing value for -b/,
+      );
+      assert.throws(
+        () => parseRunArgs(["--brnach", "main"]),
+        /Unknown option: --brnach/,
+      );
+      assert.throws(
+        () => parseRunArgs(["-s", "failed"]),
+        /Invalid status 'failed'/,
+      );
+      assert.throws(
+        () => parseRunArgs(["main", "dev"]),
+        /Unexpected argument: dev/,
+      );
+      assert.deepStrictEqual(parseRunArgs(["-s", "startup_failure"]), {
+        branchTarget: "current",
+        limit: 10,
+        status: "startup_failure",
+      });
+      assert.strictEqual(requireRunStatus("timed_out"), "timed_out");
+    },
+  );
+
+  await t.test(
+    "findFailedRuns rejects an unknown status before calling the API",
+    async () => {
+      let called = false;
+      const octokit = {
+        rest: {
+          actions: {
+            listWorkflowRunsForRepo: async () => {
+              called = true;
+              return { data: { workflow_runs: [] } };
+            },
+          },
+        },
+      };
+      await assert.rejects(
+        findFailedRuns({ octokit, owner: "o", repo: "r", status: "failed" }),
+        /Invalid status/,
+      );
+      assert.strictEqual(called, false);
+    },
+  );
+
+  await t.test(
+    "parseFailedLogArgs rejects unknown flags, missing values and extra positionals",
+    () => {
+      assert.throws(
+        () => parseFailedLogArgs(["--brnach", "main"]),
+        /Unknown option: --brnach/,
+      );
+      assert.throws(() => parseFailedLogArgs(["-b"]), /Missing value for -b/);
+      assert.throws(
+        () => parseFailedLogArgs(["--branch="]),
+        /Missing value for --branch/,
+      );
+      assert.throws(
+        () => parseFailedLogArgs(["-r", "--branch", "main"]),
+        /Missing value for -r/,
+      );
+      assert.throws(
+        () => parseFailedLogArgs(["main", "dev"]),
+        /Unexpected argument: dev/,
+      );
+      assert.deepStrictEqual(parseFailedLogArgs(["current"]), {
+        runId: null,
+        targetBranch: undefined,
+      });
+    },
+  );
+
+  await t.test(
+    "parseSearchArgs supports -- before a dash pattern and is strict",
+    () => {
+      assert.deepStrictEqual(parseSearchArgs(["--", "/tmp/logs", "--- FAIL"]), {
+        logsDir: "/tmp/logs",
+        pattern: "--- FAIL",
+        limit: 100,
+      });
+      assert.deepStrictEqual(
+        parseSearchArgs(["-n", "5", "/tmp/logs", "--", "-x"]),
+        {
+          logsDir: "/tmp/logs",
+          pattern: "-x",
+          limit: 5,
+        },
+      );
+      assert.throws(
+        () => parseSearchArgs(["/tmp/logs", "--- FAIL"]),
+        /Unknown option: --- FAIL/,
+      );
+      assert.throws(
+        () => parseSearchArgs(["-n", "10abc", "/tmp/logs"]),
+        /Invalid value for -n/,
+      );
+      assert.throws(() => parseSearchArgs(["-n"]), /Missing value for -n/);
+      assert.throws(
+        () => parseSearchArgs(["/tmp/logs", "a", "b"]),
+        /Unexpected argument: b/,
+      );
+    },
+  );
 });

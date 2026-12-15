@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  RELEASE_BRANCH_STUB_FILENAMES,
   runBackportIssues,
   runBackportPr,
   runMergeLabel,
@@ -9,6 +10,7 @@ import {
   transitionProjectItemsStatus,
   updateIssueProjectStatus,
 } from "./backports.js";
+import { ALLOWED_STUB_FILENAMES } from "./setup-release-branch.js";
 
 function createMockCore() {
   return {
@@ -30,6 +32,8 @@ function createMockCore() {
     },
   };
 }
+
+const noSleep = async () => {};
 
 test("runBackportPr - finds tracking issue and resolves via PR body addressed issue in O(1)", async () => {
   const mockCore = createMockCore();
@@ -694,6 +698,361 @@ test("runBackportIssues - throws on invalid PR number", async () => {
   );
 });
 
+test("runBackportIssues - creates backport issue from parent issue text when PR env is empty or omitted", async () => {
+  const mockCore = createMockCore();
+  const mockProcess = {
+    env: {
+      PR: "",
+      TERRAFORM_MAINTAINERS: '["testmaintainer"]',
+    },
+  };
+
+  let createdIssueParams = null;
+  let subIssueLinkedParams = null;
+
+  const mockGithub = {
+    rest: {
+      issues: {
+        create: async (params) => {
+          createdIssueParams = params;
+          return {
+            data: {
+              id: 8888,
+              number: 502,
+            },
+          };
+        },
+      },
+    },
+    request: async (endpoint, params) => {
+      if (
+        endpoint ===
+        "GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        return { data: [] };
+      }
+      if (
+        endpoint ===
+        "POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        subIssueLinkedParams = params;
+        return { data: { success: true } };
+      }
+      return { data: {} };
+    },
+  };
+
+  const mockContext = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    payload: {
+      label: { name: "release/v15" },
+      issue: {
+        number: 500,
+        title: "Cluster creation fails with timeout",
+        body: "Detailed reproduction steps for timeout bug",
+      },
+    },
+  };
+
+  await runBackportIssues({
+    github: mockGithub,
+    context: mockContext,
+    core: mockCore,
+    process: mockProcess,
+  });
+
+  assert.ok(createdIssueParams);
+  assert.strictEqual(
+    createdIssueParams.title,
+    "[release/v15] Cluster creation fails with timeout",
+  );
+  assert.ok(
+    createdIssueParams.body.includes("Backport to release/v15 for #500"),
+  );
+  assert.ok(
+    createdIssueParams.body.includes(
+      "Copied from #500:\n\nDetailed reproduction steps for timeout bug",
+    ),
+  );
+  assert.deepStrictEqual(createdIssueParams.labels, [
+    "release/v15",
+    "internal/backport",
+  ]);
+  assert.strictEqual(subIssueLinkedParams.issue_number, 500);
+  assert.strictEqual(subIssueLinkedParams.sub_issue_id, 8888);
+});
+
+test("runBackportIssues - fetches parent issue body via API when parent body is undefined and PR is omitted", async () => {
+  const mockCore = createMockCore();
+  const mockProcess = {
+    env: {
+      RELEASE_LABEL: "release/v16",
+      ISSUE_NUMBER: "700",
+      TERRAFORM_MAINTAINERS: '["testmaintainer"]',
+    },
+  };
+
+  let createdIssueParams = null;
+  let subIssueLinkedParams = null;
+  let issueGetCallCount = 0;
+
+  const mockGithub = {
+    rest: {
+      issues: {
+        get: async ({ issue_number }) => {
+          issueGetCallCount++;
+          assert.strictEqual(issue_number, 700);
+          return {
+            data: {
+              number: 700,
+              title: "OIDC import fails",
+              body: "API-fetched body describing OIDC failure",
+            },
+          };
+        },
+        create: async (params) => {
+          createdIssueParams = params;
+          return {
+            data: {
+              id: 9991,
+              number: 701,
+            },
+          };
+        },
+      },
+    },
+    request: async (endpoint, params) => {
+      if (
+        endpoint ===
+        "GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        return { data: [] };
+      }
+      if (
+        endpoint ===
+        "POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        subIssueLinkedParams = params;
+        return { data: { success: true } };
+      }
+      return { data: {} };
+    },
+  };
+
+  await runBackportIssues({
+    github: mockGithub,
+    context: {
+      repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+      payload: {},
+    },
+    core: mockCore,
+    process: mockProcess,
+  });
+
+  assert.strictEqual(issueGetCallCount, 1);
+  assert.ok(createdIssueParams);
+  assert.strictEqual(
+    createdIssueParams.title,
+    "[release/v16] OIDC import fails",
+  );
+  assert.ok(
+    createdIssueParams.body.includes("Backport to release/v16 for #700"),
+  );
+  assert.ok(
+    createdIssueParams.body.includes(
+      "Copied from #700:\n\nAPI-fetched body describing OIDC failure",
+    ),
+  );
+  assert.deepStrictEqual(createdIssueParams.labels, [
+    "release/v16",
+    "internal/backport",
+  ]);
+  assert.strictEqual(subIssueLinkedParams.issue_number, 700);
+  assert.strictEqual(subIssueLinkedParams.sub_issue_id, 9991);
+});
+
+test("runBackportIssues - consolidates parent issue fetch to single call when payload issue lacks body", async () => {
+  const mockCore = createMockCore();
+  const mockProcess = {
+    env: {
+      TERRAFORM_MAINTAINERS: '["testmaintainer"]',
+    },
+  };
+
+  let createdIssueParams = null;
+  let subIssueLinkedParams = null;
+  let issueGetCallCount = 0;
+
+  const mockGithub = {
+    rest: {
+      issues: {
+        get: async ({ issue_number }) => {
+          issueGetCallCount++;
+          assert.strictEqual(issue_number, 705);
+          return {
+            data: {
+              number: 705,
+              title: "Payload issue with title but no body",
+              body: "Fetched body from single API call",
+            },
+          };
+        },
+        create: async (params) => {
+          createdIssueParams = params;
+          return {
+            data: {
+              id: 9992,
+              number: 706,
+            },
+          };
+        },
+      },
+    },
+    request: async (endpoint, params) => {
+      if (
+        endpoint ===
+        "GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        return { data: [] };
+      }
+      if (
+        endpoint ===
+        "POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        subIssueLinkedParams = params;
+        return { data: { success: true } };
+      }
+      return { data: {} };
+    },
+  };
+
+  await runBackportIssues({
+    github: mockGithub,
+    context: {
+      repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+      payload: {
+        label: { name: "release/v15" },
+        issue: {
+          number: 705,
+          title: "Payload issue with title but no body",
+          // body is undefined
+        },
+      },
+    },
+    core: mockCore,
+    process: mockProcess,
+  });
+
+  assert.strictEqual(issueGetCallCount, 1);
+  assert.ok(createdIssueParams);
+  assert.strictEqual(
+    createdIssueParams.title,
+    "[release/v15] Payload issue with title but no body",
+  );
+  assert.ok(
+    createdIssueParams.body.includes(
+      "Copied from #705:\n\nFetched body from single API call",
+    ),
+  );
+  assert.strictEqual(subIssueLinkedParams.issue_number, 705);
+  assert.strictEqual(subIssueLinkedParams.sub_issue_id, 9992);
+});
+
+test("runBackportIssues - uses placeholder description when parent issue body is empty or whitespace-only", async () => {
+  const mockCore = createMockCore();
+  const mockProcess = {
+    env: {
+      PR: "",
+      TERRAFORM_MAINTAINERS: '["testmaintainer"]',
+    },
+  };
+
+  let createdIssueParams = null;
+
+  const mockGithub = {
+    rest: {
+      issues: {
+        get: async () => ({
+          data: {
+            number: 708,
+            title: "Issue with empty body",
+            body: "   ",
+          },
+        }),
+        create: async (params) => {
+          createdIssueParams = params;
+          return {
+            data: {
+              id: 9995,
+              number: 709,
+            },
+          };
+        },
+      },
+    },
+    request: async (endpoint) => {
+      if (endpoint.includes("/sub_issues")) {
+        return { data: [] };
+      }
+      return { data: {} };
+    },
+  };
+
+  await runBackportIssues({
+    github: mockGithub,
+    context: {
+      repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+      payload: {
+        label: { name: "release/v15" },
+        issue: {
+          number: 708,
+          title: "Issue with empty body",
+          body: "",
+        },
+      },
+    },
+    core: mockCore,
+    process: mockProcess,
+  });
+
+  assert.ok(createdIssueParams);
+  assert.ok(
+    createdIssueParams.body.includes(
+      "Copied from #708:\n\n(No description provided)",
+    ),
+  );
+});
+
+test("runBackportIssues - rejects when parent issue number is null or undefined", async () => {
+  const mockCore = createMockCore();
+  const mockProcess = {
+    env: {
+      TERRAFORM_MAINTAINERS: '["testmaintainer"]',
+    },
+  };
+
+  await assert.rejects(
+    async () => {
+      await runBackportIssues({
+        github: {},
+        context: {
+          repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+          payload: {
+            label: { name: "release/v15" },
+            issue: {
+              number: null,
+              title: "Null issue number",
+            },
+          },
+        },
+        core: mockCore,
+        process: mockProcess,
+      });
+    },
+    { message: /Invalid issue number: null/ },
+  );
+});
+
 test("runBackportIssues - handles workflow_dispatch inputs via env and fetches parent issue", async () => {
   const mockCore = createMockCore();
   const mockProcess = {
@@ -1010,6 +1369,80 @@ test('runBackportIssues - sanitizes leading "#" from ISSUE_NUMBER and PR env inp
   );
 });
 
+test('runBackportIssues - sanitizes leading "#" from context.payload.issue.number', async () => {
+  const mockCore = createMockCore();
+  const mockProcess = {
+    env: {
+      PR: "52",
+      RELEASE_LABEL: "release/v16",
+    },
+  };
+
+  let createdIssueParams = null;
+  let linkedParentIssueNumber = null;
+
+  const mockGithub = {
+    rest: {
+      issues: {
+        get: async ({ issue_number }) => {
+          if (issue_number === 52) {
+            return {
+              data: { number: 52, title: "PR Title", body: "PR Body" },
+            };
+          }
+          throw new Error(`Unexpected issue number: ${issue_number}`);
+        },
+        create: async (params) => {
+          createdIssueParams = params;
+          return { data: { id: 9999, number: 606 } };
+        },
+      },
+    },
+    request: async (endpoint, params) => {
+      if (
+        endpoint ===
+        "GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        return { data: [] };
+      }
+      if (
+        endpoint ===
+        "POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        linkedParentIssueNumber = params.issue_number;
+        return { status: 201 };
+      }
+      throw new Error(`Unexpected endpoint: ${endpoint}`);
+    },
+  };
+
+  const mockContext = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    payload: {
+      issue: {
+        number: "#500",
+        title: "Parent Issue With Hash Prefix",
+        body: "Reproduction steps",
+      },
+    },
+  };
+
+  await runBackportIssues({
+    github: mockGithub,
+    context: mockContext,
+    core: mockCore,
+    process: mockProcess,
+  });
+
+  assert.strictEqual(mockCore.failedMessage, null);
+  assert.strictEqual(linkedParentIssueNumber, 500);
+  assert.strictEqual(
+    createdIssueParams.title,
+    "[release/v16] Parent Issue With Hash Prefix",
+  );
+  assert.ok(createdIssueParams.body.includes("for #500"));
+});
+
 test("trackingRegex in backport-issues - accurately extracts PR number from hidden comment header", () => {
   const trackingRegex = /<!--\s*tracking-pr:\s*#?(\d+)\s*-->/i;
 
@@ -1120,6 +1553,7 @@ test("runMergeLabel - resolves PR from SHA via listPullRequestsAssociatedWithCom
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: {} },
@@ -1168,6 +1602,7 @@ test("runMergeLabel - skips unmerged PR when resolving via SHA", async () => {
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: {} },
@@ -1177,6 +1612,185 @@ test("runMergeLabel - skips unmerged PR when resolving via SHA", async () => {
   assert.ok(
     core.infoMessages.some((msg) =>
       msg.includes("No pull request found for merge-label; skipping."),
+    ),
+  );
+});
+
+test("runMergeLabel - retries SHA lookup when the merged PR is not yet associated", async () => {
+  const addedLabels = [];
+  const delays = [];
+  let lookups = 0;
+  const mockGithub = {
+    paginate: async (fn, params) => {
+      assert.strictEqual(params.commit_sha, "fresh-sha");
+      lookups++;
+      if (lookups === 1) {
+        return [];
+      }
+      return [
+        {
+          number: 777,
+          state: "closed",
+          merged_at: "2026-12-10T00:00:00Z",
+          base: { ref: "release/v16" },
+          body: "Addresses #686",
+        },
+      ];
+    },
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: () => {},
+      },
+      issues: {
+        get: async () => ({
+          data: {
+            pull_request: null,
+            labels: [{ name: "internal/backport" }],
+          },
+        }),
+        addLabels: async (params) => {
+          addedLabels.push(params);
+        },
+      },
+    },
+  };
+
+  const core = createMockCore();
+  const context = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    payload: {},
+  };
+
+  await runMergeLabel({
+    github: mockGithub,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    context,
+    core,
+    process: { env: { SHA: "fresh-sha", BRANCH: "release/v16" } },
+  });
+
+  assert.strictEqual(lookups, 2);
+  assert.deepStrictEqual(delays, [3000]);
+  assert.strictEqual(addedLabels.length, 1);
+  assert.strictEqual(addedLabels[0].issue_number, 686);
+  assert.deepStrictEqual(addedLabels[0].labels, ["internal/merged"]);
+  assert.ok(
+    core.infoMessages.some((msg) =>
+      msg.includes(
+        "Attempt 1/5 for SHA fresh-sha: no merged PR associated yet",
+      ),
+    ),
+  );
+});
+
+test("runMergeLabel - stops retrying SHA lookup after maxAttempts with exponential delays", async () => {
+  const delays = [];
+  let lookups = 0;
+  let addLabelsCalled = false;
+  const mockGithub = {
+    paginate: async () => {
+      lookups++;
+      return [];
+    },
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: () => {},
+      },
+      issues: {
+        addLabels: async () => {
+          addLabelsCalled = true;
+        },
+      },
+    },
+  };
+
+  const core = createMockCore();
+  const context = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    payload: {},
+  };
+
+  await runMergeLabel({
+    github: mockGithub,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    context,
+    core,
+    process: { env: { SHA: "never-sha", BRANCH: "main" } },
+  });
+
+  assert.strictEqual(lookups, 5);
+  assert.deepStrictEqual(delays, [3000, 6000, 12000, 24000]);
+  assert.strictEqual(addLabelsCalled, false);
+  assert.ok(
+    core.infoMessages.some((msg) =>
+      msg.includes(
+        "No merged PR associated with SHA never-sha after 5 attempts.",
+      ),
+    ),
+  );
+  assert.ok(
+    core.infoMessages.some((msg) =>
+      msg.includes("No pull request found for merge-label; skipping."),
+    ),
+  );
+});
+
+test("runMergeLabel - warns after maxAttempts when SHA lookup keeps failing", async () => {
+  const delays = [];
+  let lookups = 0;
+  const mockGithub = {
+    paginate: async () => {
+      lookups++;
+      throw new Error("API rate limit exceeded");
+    },
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: () => {},
+      },
+      issues: {
+        addLabels: async () => {
+          assert.fail("addLabels should not be called");
+        },
+      },
+    },
+  };
+
+  const core = createMockCore();
+  const context = {
+    repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    payload: {},
+  };
+
+  await runMergeLabel({
+    github: mockGithub,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    maxAttempts: 3,
+    initialDelayMs: 10,
+    context,
+    core,
+    process: { env: { SHA: "error-sha", BRANCH: "main" } },
+  });
+
+  assert.strictEqual(lookups, 3);
+  assert.deepStrictEqual(delays, [10, 20]);
+  assert.ok(
+    core.infoMessages.some((msg) =>
+      msg.includes(
+        "Attempt 1/3 for SHA error-sha: lookup failed: API rate limit exceeded",
+      ),
+    ),
+  );
+  assert.ok(
+    core.warningMessages.some((msg) =>
+      msg.includes(
+        "Could not fetch PR associated with SHA error-sha after 3 attempts: API rate limit exceeded",
+      ),
     ),
   );
 });
@@ -1388,6 +2002,7 @@ test("runMergeLabel - prioritizes PR matching target branch when multiple PRs as
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "release/v15" } },
@@ -1457,6 +2072,7 @@ test("runMergeLabel - falls back to fetching PR by number from workflow_run.pull
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "release/v15" } },
@@ -1513,6 +2129,7 @@ test("runMergeLabel - normalizes branch prefix (refs/heads/) when matching assoc
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "refs/heads/release/v15" } },
@@ -1590,6 +2207,7 @@ test("runMergeLabel - checks subsequent pull_requests candidates if earlier ones
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "release/v15" } },
@@ -1689,6 +2307,7 @@ test("runMergeLabel - falls back to direct listPullRequestsAssociatedWithCommit 
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "release/v15" } },
@@ -1749,6 +2368,7 @@ test("runMergeLabel - normalizes candidate base.ref prefix when matching PR from
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { BRANCH: "refs/heads/release/v15" } },
@@ -1888,6 +2508,7 @@ test("runMergeLabel - uses candidate.body directly from workflow_run.pull_reques
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: {} },
@@ -1947,6 +2568,7 @@ test("runMergeLabel - handles null and sparse entries in pulls and pull_requests
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context,
     core,
     process: { env: { SHA: "commit-sparse-sha", BRANCH: "release/v15" } },
@@ -3406,6 +4028,150 @@ test("runBackportPr - posts summary comment to tracking issue when backport PRs 
   assert.ok(createdComment.body.includes("/checks"));
 });
 
+test("RELEASE_BRANCH_STUB_FILENAMES matches setup-release-branch ALLOWED_STUB_FILENAMES", () => {
+  assert.deepStrictEqual(
+    [...RELEASE_BRANCH_STUB_FILENAMES].sort(),
+    [...ALLOWED_STUB_FILENAMES].sort(),
+  );
+});
+
+function createStubGuardScenario(diffOutput) {
+  const gitCalls = [];
+  const createdPrs = [];
+  const mockGitExec = async (args) => {
+    gitCalls.push(args);
+    if (args[0] === "diff") {
+      return { stdout: diffOutput, stderr: "" };
+    }
+    return { stdout: "", stderr: "" };
+  };
+  const mockGithub = {
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: async () => ({
+          data: [
+            {
+              number: 42,
+              title: "fix: something",
+              base: { ref: "main" },
+              merged_at: "2026-10-01T00:00:00Z",
+              body: "PR body\n\n- Addresses: #2000",
+            },
+          ],
+        }),
+      },
+      pulls: {
+        create: async (params) => {
+          createdPrs.push(params);
+          return {
+            data: {
+              number: 1042,
+              node_id: "PR_node_id",
+              html_url:
+                "https://github.com/rancher/terraform-provider-rancher2/pull/1042",
+            },
+          };
+        },
+      },
+      issues: {
+        addLabels: async () => ({}),
+        addAssignees: async () => ({}),
+        createComment: async () => ({ data: {} }),
+      },
+    },
+    graphql: async () => ({}),
+    request: async (endpoint) => {
+      if (endpoint === "GET /search/issues") {
+        return {
+          data: {
+            items: [
+              {
+                number: 2000,
+                title: "Tracking issue 2000",
+                labels: [
+                  { name: "internal/tracking" },
+                  { name: "release/v15" },
+                ],
+                body: "<!-- tracking-pr: #42 -->",
+                pull_request: null,
+              },
+            ],
+          },
+        };
+      }
+      if (
+        endpoint ===
+        "GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
+      ) {
+        return {
+          data: [
+            {
+              number: 2001,
+              title: "[release/v15] Sub issue",
+              labels: [{ name: "release/v15" }],
+            },
+          ],
+        };
+      }
+      if (endpoint === "POST /graphql") {
+        return { data: {} };
+      }
+      throw new Error(`Unexpected endpoint: ${endpoint}`);
+    },
+  };
+  const args = {
+    github: mockGithub,
+    context: {
+      repo: { owner: "rancher", repo: "terraform-provider-rancher2" },
+    },
+    core: createMockCore(),
+    process: { env: { MERGE_COMMIT_SHA: "sha_stub_guard" } },
+    gitExec: mockGitExec,
+  };
+  return { args, gitCalls, createdPrs };
+}
+
+test("runBackportPr - fails backport without pushing when cherry-pick modifies a release branch caller stub", async () => {
+  const { args, gitCalls, createdPrs } = createStubGuardScenario(
+    ".github/workflows/release.yml\ninternal/foo.go\n",
+  );
+
+  await assert.rejects(
+    runBackportPr(args),
+    /Sub-issue #2001 \(release\/v15\): Backport would modify release branch caller stub\(s\): \.github\/workflows\/release\.yml\./,
+  );
+
+  const diffCall = gitCalls.find((c) => c[0] === "diff");
+  assert.deepStrictEqual(diffCall, [
+    "diff",
+    "--name-only",
+    "origin/release/v15",
+    "HEAD",
+  ]);
+  assert.ok(!gitCalls.some((c) => c[0] === "push"));
+  assert.strictEqual(createdPrs.length, 0);
+  assert.ok(gitCalls.some((c) => c[0] === "cherry-pick" && c[1] === "--abort"));
+  assert.ok(
+    gitCalls.some(
+      (c) => c[0] === "checkout" && c[1] === "main" && c[2] === "-f",
+    ),
+  );
+});
+
+test("runBackportPr - pushes and creates backport PR when no caller stub is modified", async () => {
+  const { args, gitCalls, createdPrs } = createStubGuardScenario(
+    "internal/foo.go\n.github/workflows/scripts/release.yml\n.github/workflows/scripts/backports.js\n",
+  );
+
+  await runBackportPr(args);
+
+  assert.ok(
+    gitCalls.some((c) => c[0] === "push" && c[2] === "backport-42-release-v15"),
+  );
+  assert.strictEqual(createdPrs.length, 1);
+  assert.strictEqual(createdPrs[0].base, "release/v15");
+});
+
 test("runMergeLabel - posts progression comment to tracking issue linking release-please PR", async () => {
   const mockCore = createMockCore();
   let createdComment = null;
@@ -3454,6 +4220,7 @@ test("runMergeLabel - posts progression comment to tracking issue linking releas
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context: mockContext,
     core: mockCore,
     process: { env: {} },
@@ -3856,6 +4623,7 @@ test("runMergeLabel - updates project status to Ready for QA when labeling issue
 
   await runMergeLabel({
     github: mockGithub,
+    sleep: noSleep,
     context: mockContext,
     core: mockCore,
     process: { env: {} },

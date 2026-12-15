@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { getRepoRoot, runCommand } from "./utils.js";
+import { fileExists, getRepoRoot, isMainModule, runCommand } from "./utils.js";
 
 export const SUPPORTED_TARGETS = [
   "all",
@@ -119,6 +118,7 @@ export async function runFormat({
 
   const repoRoot = await getRepoRoot();
   const workingDir = cwd || repoRoot;
+  const hasGo = await fileExists(path.join(workingDir, "go.mod"));
 
   const normalized = target === "gofmt" ? "go" : target;
   const toolsToRun =
@@ -130,6 +130,17 @@ export async function runFormat({
   let overallSuccess = true;
 
   for (const tool of toolsToRun) {
+    if ((tool === "go" || tool === "golangci-lint") && !hasGo) {
+      results.push({
+        target: tool,
+        success: true,
+        code: 0,
+        stdout: `Skipping ${tool}: no go.mod found in '${workingDir}'`,
+        stderr: "",
+      });
+      continue;
+    }
+
     let res;
     if (tool === "go") {
       if (check) {
@@ -233,10 +244,7 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
-) {
+if (isMainModule(import.meta.url)) {
   main().catch((err) => {
     console.error(`❌ Fatal error in format runner: ${err?.message || err}`);
     process.exit(1);

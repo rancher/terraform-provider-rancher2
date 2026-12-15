@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { validatePrDescription } from "./validate-pr-description.js";
-import { runBackportIssues } from "./backports.js";
+import { runBackportIssues, updateIssueProjectStatus } from "./backports.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,7 +36,7 @@ export default async ({
       fsModule,
     });
   case "rc-notify":
-    return await runRcNotify({ github, context, core, process });
+    return await runRcNotify({ github, context, core, process, getOctokit });
   case "publish-release":
     return await runPublishRelease({ github, context, core, process });
   case "tracking-issue":
@@ -103,6 +103,7 @@ export async function runRcNotify({
   context,
   core,
   process = globalThis.process,
+  getOctokit,
 }) {
   let tagName =
     process?.env?.TAG ||
@@ -145,6 +146,27 @@ export async function runRcNotify({
     );
   }
 
+  // The workflow GITHUB_TOKEN cannot write to organization Projects V2, so the
+  // project status update needs a dedicated client built from GITHUB_ISSUES_TOKEN.
+  const issuesToken = process?.env?.GITHUB_ISSUES_TOKEN
+    ? process.env.GITHUB_ISSUES_TOKEN.trim()
+    : undefined;
+  const octokitFactory =
+    typeof getOctokit === "function"
+      ? getOctokit
+      : typeof github?.getOctokit === "function"
+        ? github.getOctokit.bind(github)
+        : undefined;
+  const issuesGithub =
+    issuesToken && typeof octokitFactory === "function"
+      ? octokitFactory(issuesToken)
+      : github;
+  if (issuesGithub === github) {
+    core?.warning?.(
+      "GITHUB_ISSUES_TOKEN or getOctokit is unavailable. Project status updates will use the default token and may fail.",
+    );
+  }
+
   core?.info?.(`RC Detected: ${tagName}`);
   core?.info?.(
     `Searching for open issues with labels: "${branchLabel}", "internal/backport", and "internal/merged"`,
@@ -172,7 +194,9 @@ export async function runRcNotify({
   const releaseUrl = `https://github.com/${owner}/${repo}/releases/tag/${tagName}`;
   const commentBody = `New Release Candidate Available for Validation: [${tagName}](${releaseUrl})\n\n`;
 
+  const targetStatus = "Ready for QA";
   let commentedCount = 0;
+  const statusNotUpdated = [];
   for (const issue of issues) {
     try {
       await github.rest.issues.createComment({
@@ -189,6 +213,22 @@ export async function runRcNotify({
           `Failed to comment on issue #${issue.number}: ${error.message}`,
         );
       }
+      continue;
+    }
+
+    // updateIssueProjectStatus never throws. It returns false when the issue was
+    // not moved, which covers GraphQL/permission failures as well as issues that
+    // are not on a project board. Track these so the run reports them.
+    const statusUpdated = await updateIssueProjectStatus({
+      github: issuesGithub,
+      owner,
+      repo,
+      issueNumber: issue.number,
+      targetStatus,
+      core,
+    });
+    if (!statusUpdated) {
+      statusNotUpdated.push(issue.number);
     }
   }
 
@@ -196,6 +236,16 @@ export async function runRcNotify({
     core?.info?.(`Success! Notified ${commentedCount} issues.`);
   } else {
     core?.info?.(`Notified ${commentedCount} of ${issues.length} issues.`);
+  }
+
+  if (statusNotUpdated.length > 0) {
+    core?.warning?.(
+      `Project status was not set to "${targetStatus}" for ${statusNotUpdated.length} of ${commentedCount} notified issues: ${statusNotUpdated.map((n) => `#${n}`).join(", ")}. Move them manually.`,
+    );
+  } else if (commentedCount > 0) {
+    core?.info?.(
+      `Set project status to "${targetStatus}" for ${commentedCount} issues.`,
+    );
   }
 }
 
@@ -734,69 +784,103 @@ export async function runTrackingIssue({
             typeof l === "string" ? l : l?.name,
           );
 
-          if (currentLabels.includes("internal/tracking")) {
+          const initialLabelsToAdd = [];
+          if (!currentLabels.includes("internal/tracking")) {
+            initialLabelsToAdd.push("internal/tracking");
+          } else {
             core.info(
-              `Issue #${issueNumber} already has 'internal/tracking' label. Skipping.`,
+              `Issue #${issueNumber} already has 'internal/tracking' label.`,
             );
-            try {
-              await runBackportIssues({
-                github,
-                context: { ...context, repo: { owner, repo } },
-                core,
-                process: {
-                  ...process,
-                  env: {
-                    ...process?.env,
-                    RELEASE_LABEL: targetReleaseBranch,
-                    ISSUE_NUMBER: String(issueNumber),
-                    PR: String(pr.number),
-                  },
-                },
-              });
-            } catch (subIssueErr) {
-              core.warning(
-                `Direct sub-issue creation failed for already tracked issue #${issueNumber}: ${subIssueErr.message}`,
-              );
-            }
-            continue;
           }
-
-          const initialLabelsToAdd = ["internal/tracking"];
           if (!currentLabels.includes("internal/user")) {
             initialLabelsToAdd.push("internal/user");
           }
 
-          await github.rest.issues.addLabels({
-            owner,
-            repo,
-            issue_number: issueNumber,
-            labels: initialLabelsToAdd,
-          });
-          core.info(
-            `Added labels [${initialLabelsToAdd.join(", ")}] to issue #${issueNumber}`,
+          if (initialLabelsToAdd.length > 0) {
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              labels: initialLabelsToAdd,
+            });
+            core.info(
+              `Added labels [${initialLabelsToAdd.join(", ")}] to issue #${issueNumber}`,
+            );
+          }
+
+          let existingComments = [];
+          try {
+            if (
+              typeof github?.paginate === "function" &&
+              github?.rest?.issues?.listComments
+            ) {
+              existingComments = await github.paginate(
+                github.rest.issues.listComments,
+                { owner, repo, issue_number: issueNumber },
+              );
+            } else if (
+              typeof github?.rest?.issues?.listComments === "function"
+            ) {
+              const res = await github.rest.issues.listComments({
+                owner,
+                repo,
+                issue_number: issueNumber,
+              });
+              existingComments = res.data || [];
+            }
+          } catch (commErr) {
+            core.warning(
+              `Could not fetch existing comments for issue #${issueNumber}: ${commErr.message}`,
+            );
+            throw commErr;
+          }
+
+          const hasLinkComment = (existingComments || []).some((c) =>
+            new RegExp(
+              `<!--\\s*tracking-pr:\\s*#?${pr.number}\\s*-->`,
+              "i",
+            ).test(c?.body || ""),
           );
 
-          const linkCommentBody = `<!-- tracking-pr: #${pr.number} -->\nThis is the tracking issue for PR #${pr.number}`;
-          await github.rest.issues.createComment({
-            owner,
-            repo,
-            issue_number: issueNumber,
-            body: linkCommentBody,
-          });
-          core.info(
-            `Added PR linking comment for PR #${pr.number} to issue #${issueNumber}`,
+          if (!hasLinkComment) {
+            const linkCommentBody = `<!-- tracking-pr: #${pr.number} -->\nThis is the tracking issue for PR #${pr.number}`;
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: linkCommentBody,
+            });
+            core.info(
+              `Added PR linking comment for PR #${pr.number} to issue #${issueNumber}`,
+            );
+          } else {
+            core.info(
+              `PR linking comment for PR #${pr.number} already present on issue #${issueNumber}`,
+            );
+          }
+
+          const hasInstructionComment = (existingComments || []).some((c) =>
+            (c?.body || "").includes(
+              "A label has been added for the latest release branch",
+            ),
           );
 
-          const instructionCommentBody = `A label has been added for the latest release branch, if you need this change to go to any other release branches, please add labels for the branches you need this to go to. Please don't skip branches, eg. if you need something added to release/v13 and the latest is release/v15, you must also add release/v14. Once a label is added a sub-issue will be generated to facilitate the backport, these sub-issues must be in place before the PR is merged or automatic backports won't happen.`;
-          await github.rest.issues.createComment({
-            owner,
-            repo,
-            issue_number: issueNumber,
-            body: instructionCommentBody,
-          });
-          core.info(
-            `Added release branch instructions comment to issue #${issueNumber}`,
-          );
+          if (!hasInstructionComment) {
+            const instructionCommentBody = `A label has been added for the latest release branch, if you need this change to go to any other release branches, please add labels for the branches you need this to go to. Please don't skip branches, eg. if you need something added to release/v13 and the latest is release/v15, you must also add release/v14. Once a label is added a sub-issue will be generated to facilitate the backport, these sub-issues must be in place before the PR is merged or automatic backports won't happen.`;
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: instructionCommentBody,
+            });
+            core.info(
+              `Added release branch instructions comment to issue #${issueNumber}`,
+            );
+          } else {
+            core.info(
+              `Release branch instructions comment already present on issue #${issueNumber}`,
+            );
+          }
 
           // Directly create the backport sub-issue BEFORE adding the release label.
           // Adding the release label triggers backport-issues.yml via the 'issues: labeled' event.

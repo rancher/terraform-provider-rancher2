@@ -123,6 +123,7 @@ export const GH_FLAGS_CONSUMING_ARG = new Set([
 
 export const BLACKLIST_PATHS = [
   "/etc/",
+  "/private/",
   "/var/",
   "/usr/",
   "~/.ssh/",

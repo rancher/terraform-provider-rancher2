@@ -5,6 +5,27 @@ import { getRepoRoot } from "./utils.js";
 const execAsync = promisify(exec);
 
 /**
+ * Quotes a value as a single POSIX shell word. `exec` runs commands through /bin/sh,
+ * so an absolute interpreter path containing spaces or metacharacters must be quoted.
+ * @param {string} value
+ * @returns {string}
+ */
+export function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+// Run the validation scripts with the same Node runtime that launched the orchestrator,
+// not whichever `node` happens to be first on PATH.
+const NODE_BIN = shellQuote(process.execPath);
+
+export const DEFAULT_QA_COMMANDS = Object.freeze([
+  `${NODE_BIN} .gemini/skills/code-validation/scripts/lint.js all`,
+  `${NODE_BIN} .gemini/skills/code-validation/scripts/test.js all`,
+]);
+
+export const DEFAULT_FIXER_COMMAND = `${NODE_BIN} .gemini/skills/code-validation/scripts/lint.js all --fix`;
+
+/**
  * Runs the workspace tests and linters programmatically.
  * When `fix: true` is requested, the fixer is run sequentially before validation
  * to ensure determinism and prevent test runner race conditions.
@@ -14,20 +35,18 @@ const execAsync = promisify(exec);
  * @param {Function} [options.execFn=null] - Custom exec function for dependency injection in testing
  * @param {Array<string>} [options.commands] - Test and linter commands to run
  * @param {string} [options.fixerCommand] - Fixer command to run when fix is true
- * @param {string} [options.cwd=null] - Working directory for test and linter execution
+ * @param {string} [options.cwd] - Working directory for commands (default: repository root)
  * @returns {Promise<{success: boolean, stdout: string, stderr: string}>}
  */
 export async function runQAPipeline({
   fix = false,
   execFn = null,
-  commands = [
-    `${process.execPath} .gemini/skills/code-validation/scripts/lint.js all`,
-    `${process.execPath} .gemini/skills/code-validation/scripts/test.js all`,
-  ],
-  fixerCommand = `${process.execPath} .gemini/skills/code-validation/scripts/lint.js all --fix`,
+  commands = [...DEFAULT_QA_COMMANDS],
+  fixerCommand = DEFAULT_FIXER_COMMAND,
   cwd = null,
 } = {}) {
   const runner = execFn || execAsync;
+  // Commands use repo-relative paths, so always run them from the repository root.
   const repoRoot = cwd || (await getRepoRoot());
 
   let fixResult = null;

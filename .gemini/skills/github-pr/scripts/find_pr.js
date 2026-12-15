@@ -1,5 +1,12 @@
 #!/usr/bin/env node
-import { getCurrentPRNumber, getOctokit, getRepoDetails } from "./auth.js";
+import {
+  assertPrUrlRepo,
+  getCurrentPRNumber,
+  getOctokit,
+  getRepoDetails,
+  isOptionLike,
+} from "./auth.js";
+import { isMainModule } from "./is-main-module.js";
 
 /**
  * Fetches pull request details via Octokit.
@@ -20,11 +27,20 @@ export async function findPR({ octokit, owner, repo, target }) {
     trimmedTarget !== "current" &&
     trimmedTarget !== "HEAD"
   ) {
-    const urlMatch = trimmedTarget.match(/\/pull\/(\d+)/);
     if (/^#?\d+$/.test(trimmedTarget)) {
       pullNumber = parseInt(trimmedTarget.replace(/^#/, ""), 10);
-    } else if (urlMatch) {
-      pullNumber = parseInt(urlMatch[1], 10);
+      if (pullNumber < 1) {
+        throw new Error(
+          `Invalid PR number '${trimmedTarget}'. The PR number must be a positive integer.`,
+        );
+      }
+    } else if (/^https?:\/\//i.test(trimmedTarget)) {
+      // Anchored match that also checks the URL's owner/repo against the target repository
+      pullNumber = assertPrUrlRepo(trimmedTarget, owner, repo);
+    } else if (isOptionLike(trimmedTarget)) {
+      throw new Error(
+        `Invalid PR target '${trimmedTarget}'. Expected a PR number, PR URL, or branch name.`,
+      );
     } else {
       const headSpec = trimmedTarget.includes(":")
         ? trimmedTarget
@@ -114,11 +130,20 @@ async function main() {
     printHelp();
     process.exit(0);
   }
+  const unknown = args.find((a) => isOptionLike(a));
+  if (unknown) {
+    console.error(`❌ Error: Unknown option: ${unknown}`);
+    process.exit(1);
+  }
+  if (args.length > 1) {
+    console.error(`❌ Error: Unexpected argument: ${args[1]}`);
+    process.exit(1);
+  }
   const target = args[0];
-  const { owner, repo } = await getRepoDetails();
-  const octokit = await getOctokit();
 
   try {
+    const { owner, repo } = await getRepoDetails();
+    const octokit = await getOctokit();
     const pr = await findPR({ octokit, owner, repo, target });
     const stateDesc = pr.merged
       ? "MERGED"
@@ -139,9 +164,6 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }

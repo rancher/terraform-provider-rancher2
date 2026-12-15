@@ -1,13 +1,29 @@
 #!/usr/bin/env node
-import { Buffer } from "node:buffer";
-import crypto from "node:crypto";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { logError } from "../../../orchestrator/lib/logger.js";
-import { findFailedRuns } from "./find_failed_runs.js";
 import { getCurrentBranch, getOctokit, getRepoDetails } from "./auth.js";
-import { parseRunId } from "./constants.js";
+import { findFailedRuns } from "./find_failed_runs.js";
+import {
+  fetchJobLog,
+  isFailedJob,
+  isMainModule,
+  parseRunId,
+  requireEqualsValue,
+  requireOptionValue,
+  requirePositiveInt,
+} from "./utils.js";
+
+/** Maximum length of the job-name part of a saved log file name (keeps names well under NAME_MAX). */
+export const MAX_JOB_FILE_NAME_LENGTH = 100;
+
+/**
+ * Default directory for downloaded logs of a run.
+ * @param {number} runId
+ * @returns {string}
+ */
+export function defaultOutputDir(runId) {
+  return `/tmp/ci-logs-${runId}`;
+}
 
 /**
  * Downloads logs for a workflow run and saves them locally.
@@ -15,25 +31,24 @@ import { parseRunId } from "./constants.js";
  * @param {import('octokit').Octokit} params.octokit
  * @param {string} params.owner
  * @param {string} params.repo
- * @param {number} params.runId
- * @param {string} params.outputDir
+ * @param {number|string} params.runId
+ * @param {string} [params.outputDir] - Defaults to /tmp/ci-logs-<run_id>
  * @param {boolean} [params.failedOnly=false]
- * @returns {Promise<{outputDir: string, jobsCount: number}>}
+ * @returns {Promise<{outputDir: string, jobsCount: number, skippedJobIds: Array<number>}>}
  */
 export async function downloadLogs({
   octokit,
   owner,
   repo,
-  runId,
+  runId: rawRunId,
   outputDir,
   failedOnly = false,
 }) {
-  const validRunId = parseRunId(runId);
-  if (!validRunId) {
-    throw new Error(`Invalid workflow run ID: ${runId}`);
+  const runId = parseRunId(rawRunId);
+  if (runId === null) {
+    throw new Error(`Invalid workflow run ID: '${rawRunId}'`);
   }
-
-  outputDir = outputDir || path.join(os.tmpdir(), `ci-logs-${validRunId}`);
+  outputDir = outputDir || defaultOutputDir(runId);
   await fs.mkdir(outputDir, { recursive: true });
 
   // List all jobs for the workflow run across all pages
@@ -41,87 +56,57 @@ export async function downloadLogs({
     ? await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRun, {
       owner,
       repo,
-      run_id: validRunId,
+      run_id: runId,
       per_page: 100,
     })
     : (
       await octokit.rest.actions.listJobsForWorkflowRun({
         owner,
         repo,
-        run_id: validRunId,
-        per_page: 100,
+        run_id: runId,
       })
     ).data.jobs || [];
 
-  const targetJobs = failedOnly
-    ? jobs.filter(
-      (j) =>
-        j.conclusion === "failure" ||
-          j.conclusion === "timed_out" ||
-          j.conclusion === "startup_failure" ||
-          j.conclusion === "cancelled" ||
-          j.status === "in_progress",
-    )
-    : jobs.filter((j) => j.status !== "queued" && j.conclusion !== "skipped");
+  const targetJobs = failedOnly ? jobs.filter(isFailedJob) : jobs;
 
   let savedCount = 0;
+  const skipped = [];
 
   for (const job of targetJobs) {
-    let logText;
-    let filePath;
-    try {
-      const response = await octokit.rest.actions.downloadJobLogsForWorkflowRun(
-        {
-          owner,
-          repo,
-          job_id: job.id,
-        },
-      );
-
-      if (Buffer.isBuffer(response.data)) {
-        logText = response.data.toString("utf8");
-      } else if (
-        response.data instanceof ArrayBuffer ||
-        ArrayBuffer.isView(response.data)
-      ) {
-        logText = Buffer.from(response.data).toString("utf8");
-      } else {
-        logText =
-          typeof response.data === "string"
-            ? response.data
-            : response.data != null
-              ? String(response.data)
-              : "";
-      }
-      const rawJobName = job.name || `job_${job.id}`;
-      const safeJobName = rawJobName
-        .replace(/[^a-zA-Z0-9._-]/g, "_")
-        .slice(0, 100);
-      const hash = crypto
-        .createHash("sha256")
-        .update(rawJobName)
-        .digest("hex")
-        .slice(0, 8);
-      filePath = path.join(
-        outputDir,
-        `job-${job.id}-${safeJobName}-${hash}.log`,
-      );
-    } catch (err) {
-      if (err.status === 401 || err.status === 403) {
-        throw err;
-      }
-      if (err.status !== 404 && err.status !== 410) {
-        logError(`Error downloading logs for job ${job.id}: ${err.message}`);
-      }
-      // Some jobs might not have logs available yet
+    // fetchJobLog returns null only when the log is not (yet) available; auth
+    // and other errors propagate so a bad token is never reported as success.
+    const logText = await fetchJobLog({ octokit, owner, repo, jobId: job.id });
+    if (logText === null) {
+      skipped.push(job.id);
       continue;
     }
-
+    const filePath = path.join(
+      outputDir,
+      `job-${job.id}-${safeJobFileName(job)}.log`,
+    );
     await fs.writeFile(filePath, logText, "utf8");
     savedCount++;
   }
 
-  return { outputDir, jobsCount: savedCount };
+  return { outputDir, jobsCount: savedCount, skippedJobIds: skipped };
+}
+
+/**
+ * Builds a filesystem-safe name for a job, falling back to `job_<id>` when the
+ * API returns a null, missing, or empty job name. The result is capped at
+ * MAX_JOB_FILE_NAME_LENGTH characters so long matrix job names cannot exceed
+ * NAME_MAX; the `job-<id>` prefix added by the caller keeps names unique.
+ * @param {{id: number, name?: string|null}} job
+ * @returns {string}
+ */
+export function safeJobFileName(job) {
+  const name =
+    typeof job?.name === "string" && job.name.trim()
+      ? job.name
+      : `job_${job?.id}`;
+  return name
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .slice(0, MAX_JOB_FILE_NAME_LENGTH);
 }
 
 /**
@@ -132,12 +117,17 @@ export async function downloadLogs({
  * - [run_id]
  * - ['current', output_dir]
  * - [-o, output_dir] or [--output, output_dir] or [--output=dir]
+ * - [-r, run_id] or [--run, run_id] or [--run-id, run_id] or [--run=run_id]
  * - [--failed-only] or [-f]
+ * A positional that starts with a digit or `#` and has no `/` must be a valid
+ * run ID (so `123abc` is an error, not an output directory). Options require a
+ * value, and unknown flags or extra positional arguments are rejected.
  * @param {Array<string>} [args]
  * @returns {{runId: number|null, outputDir: string|null, failedOnly: boolean}}
  */
 export function parseDownloadArgs(args = []) {
   let runId = null;
+  let flagRunId = null;
   let outputDir = null;
   let failedOnly = false;
 
@@ -146,54 +136,56 @@ export function parseDownloadArgs(args = []) {
     const arg = args[i];
     if (arg === "--failed-only" || arg === "-f") {
       failedOnly = true;
-    } else if ((arg === "-o" || arg === "--output") && i + 1 < args.length) {
-      outputDir = args[++i];
+    } else if (arg === "-o" || arg === "--output") {
+      outputDir = requireOptionValue(args, i++);
     } else if (arg.startsWith("--output=") || arg.startsWith("-o=")) {
-      outputDir = arg.slice(arg.indexOf("=") + 1);
-    } else if (
-      (arg === "-r" || arg === "--run" || arg === "--run-id") &&
-      i + 1 < args.length
-    ) {
-      runId = parseRunId(args[++i]) ?? runId;
+      outputDir = requireEqualsValue(arg);
+    } else if (arg === "-r" || arg === "--run" || arg === "--run-id") {
+      flagRunId = requirePositiveInt(arg, requireOptionValue(args, i++), {
+        allowHash: true,
+      });
     } else if (
       arg.startsWith("-r=") ||
       arg.startsWith("--run=") ||
       arg.startsWith("--run-id=")
     ) {
-      runId = parseRunId(arg.slice(arg.indexOf("=") + 1)) ?? runId;
-    } else if (arg && !arg.startsWith("-")) {
+      const eq = arg.indexOf("=");
+      flagRunId = requirePositiveInt(arg.slice(0, eq), arg.slice(eq + 1), {
+        allowHash: true,
+      });
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else if (arg) {
       positional.push(arg);
     }
   }
 
-  if (positional.length > 0) {
-    const first = positional[0];
-    const parsedFirst = parseRunId(first);
-    if (parsedFirst !== null) {
-      runId = runId ?? parsedFirst;
-      if (positional.length > 1 && !outputDir) {
-        outputDir = positional[1];
-      }
-    } else if (first === "current") {
-      runId = null;
-      if (positional.length > 1 && !outputDir) {
-        outputDir = positional[1];
-      }
-    } else {
-      if (!outputDir) {
-        outputDir = first;
-      }
-      if (positional.length > 1) {
-        const parsedSecond = parseRunId(positional[1]);
-        if (parsedSecond !== null) {
-          runId = runId ?? parsedSecond;
-        }
-      }
+  const looksLikeRunId = (value) => /^#?\d/.test(value) && !value.includes("/");
+  const rest = [...positional];
+  if (rest.length > 0 && (looksLikeRunId(rest[0]) || rest[0] === "current")) {
+    const first = rest.shift();
+    if (first !== "current") {
+      runId = requirePositiveInt("run_id", first, { allowHash: true });
     }
+  }
+  if (rest.length > 0 && !outputDir) {
+    outputDir = rest.shift();
+    if (runId === null && rest.length > 0 && looksLikeRunId(rest[0])) {
+      runId = requirePositiveInt("run_id", rest.shift(), { allowHash: true });
+    }
+  }
+  if (rest.length > 0) {
+    throw new Error(`Unexpected argument: ${rest[0]}`);
+  }
+  if (flagRunId !== null) {
+    if (runId !== null && runId !== flagRunId) {
+      throw new Error(`Conflicting run IDs: ${runId} and ${flagRunId}`);
+    }
+    runId = flagRunId;
   }
 
   if (runId && !outputDir) {
-    outputDir = path.join(os.tmpdir(), `ci-logs-${runId}`);
+    outputDir = defaultOutputDir(runId);
   }
 
   return { runId, outputDir, failedOnly };
@@ -204,15 +196,18 @@ export function parseDownloadArgs(args = []) {
  */
 export function printHelp() {
   console.log(`Usage: download_logs.js [run_id] [output_dir] [--failed-only]
-   or: download_logs.js [-o output_dir] [-f]
+   or: download_logs.js [-r run_id] [-o output_dir] [-f]
 
 Arguments:
   run_id                       Workflow run ID (default: latest failed run on current branch)
-  output_dir                   Directory path to save downloaded logs (default: /tmp/ci-logs-<run_id>)
+  output_dir                   Directory path to save downloaded logs (default: /tmp/ci-logs-<run_id>).
+                               A positional starting with a digit is read as a run ID; use -o or a
+                               path containing '/' (e.g. ./2024-logs) for such directory names.
 
 Options:
+  -r, --run, --run-id <id>     Workflow run ID to download
   -o, --output <dir>           Output directory path for saved logs
-  -f, --failed-only            Download logs only for failed/timed_out jobs
+  -f, --failed-only            Download logs only for failed, timed out, cancelled, or in-progress jobs
   -h, --help                   Show this help message
 
 Environment Variables:
@@ -227,11 +222,18 @@ async function main() {
     printHelp();
     process.exit(0);
   }
+  let parsedArgs;
+  try {
+    parsedArgs = parseDownloadArgs(args);
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
   const {
     runId: parsedRunId,
     outputDir: parsedOutputDir,
     failedOnly,
-  } = parseDownloadArgs(args);
+  } = parsedArgs;
   let runId = parsedRunId;
   let outputDir = parsedOutputDir;
 
@@ -254,7 +256,7 @@ async function main() {
     }
     runId = failedRuns[0].id;
     if (!outputDir) {
-      outputDir = path.join(os.tmpdir(), `ci-logs-${runId}`);
+      outputDir = defaultOutputDir(runId);
     }
   }
 
@@ -274,15 +276,17 @@ async function main() {
     console.log(
       `✅ Successfully saved ${result.jobsCount} job log(s) to: ${result.outputDir}`,
     );
+    if (result.skippedJobIds.length > 0) {
+      console.log(
+        `⚠️  Logs not yet available for job(s): ${result.skippedJobIds.join(", ")}`,
+      );
+    }
   } catch (err) {
-    logError(`Error downloading logs: ${err.message}`);
+    console.error(`❌ Error downloading logs: ${err.message}`);
     process.exit(1);
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/^.*\//, ""))
-) {
+if (isMainModule(import.meta.url)) {
   main();
 }
