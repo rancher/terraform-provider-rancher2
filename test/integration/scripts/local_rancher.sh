@@ -134,7 +134,7 @@ if [ "$ACTION" = "cleanup" ]; then
 fi
 
 # --- Prerequisite checks ---
-for cmd in k3d kubectl helm openssl docker; do
+for cmd in k3d kubectl helm openssl docker curl; do
   if ! command -v "$cmd" &>/dev/null; then
     fatal "$cmd is not installed. Please ensure it is in PATH."
   fi
@@ -252,6 +252,50 @@ API_URL="https://${HOSTNAME}"
 if [ "$HTTPS_PORT" != "443" ]; then
   API_URL="https://${HOSTNAME}:${HTTPS_PORT}"
 fi
+
+# helm --wait only waits for the Rancher deployment. Rancher installs the
+# webhook and registers the machine config schemas after it starts, so wait for
+# those too, or the first requests can fail with "no endpoints available for
+# service rancher-webhook" or "Unknown schema type".
+wait_for_rancher_webhook() {
+  info "Waiting for the rancher-webhook deployment..."
+  for _ in $(seq 1 60); do
+    if kubectl -n cattle-system get deployment rancher-webhook &>/dev/null; then
+      kubectl -n cattle-system rollout status deployment/rancher-webhook --timeout=5m
+      return
+    fi
+    sleep 5
+  done
+
+  fatal "The rancher-webhook deployment was not created after 300 seconds."
+}
+
+wait_for_machine_config_schema() {
+  local schema="rke-machine-config.cattle.io.harvesterconfig"
+  info "Waiting for the $schema schema..."
+
+  local token status
+  for _ in $(seq 1 60); do
+    token=$(curl -sk "${API_URL}/v3-public/localProviders/local?action=login" \
+      -H 'Content-Type: application/json' \
+      -d '{"username":"admin","password":"admin"}' |
+      sed -n 's/.*"token":"\([^"]*\)".*/\1/p' || true)
+    if [ -n "$token" ]; then
+      status=$(curl -sk -o /dev/null -w '%{http_code}' \
+        -H "Authorization: Bearer ${token}" \
+        "${API_URL}/k8s/clusters/local/v1/schemas/${schema}" || true)
+      if [ "$status" = "200" ]; then
+        return
+      fi
+    fi
+    sleep 5
+  done
+
+  fatal "The $schema schema was not available after 300 seconds."
+}
+
+wait_for_rancher_webhook
+wait_for_machine_config_schema
 
 info "Rancher is deployed!"
 info "Access URL:          $API_URL"
