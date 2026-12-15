@@ -12,6 +12,14 @@ ENHANCEMENTS:
 BUGFIXES:
 
 
+## [15.4.0](https://github.com/rancher/terraform-provider-rancher2/compare/v15.3.0...v15.4.0) (2026-12-15)
+
+
+### Bug Fixes
+
+* clarify CLIConfig documentation comment in provider ([#2694](https://github.com/rancher/terraform-provider-rancher2/issues/2694)) ([#2698](https://github.com/rancher/terraform-provider-rancher2/issues/2698)) ([e8b3d2b](https://github.com/rancher/terraform-provider-rancher2/commit/e8b3d2bcc6309f04c411359ffca445916a6751b3))
+* reuse a valid kubeconfig during cluster refresh ([#2558](https://github.com/rancher/terraform-provider-rancher2/issues/2558)) ([#2759](https://github.com/rancher/terraform-provider-rancher2/issues/2759)) ([7e7e074](https://github.com/rancher/terraform-provider-rancher2/commit/7e7e0748f0f7d9d11d41a8f627c163a1874f6e24))
+
 ## [15.3.0](https://github.com/rancher/terraform-provider-rancher2/compare/v15.1.2...v15.3.0) (2026-11-12)
 
 
