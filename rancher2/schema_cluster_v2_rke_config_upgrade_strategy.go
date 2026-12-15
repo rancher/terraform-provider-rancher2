@@ -47,7 +47,7 @@ func clusterV2RKEConfigUpgradeStrategyDrainOptionsFields() map[string]*schema.Sc
 		"grace_period": {
 			Type:        schema.TypeInt,
 			Optional:    true,
-			Computed:    true,
+			Default:     -1,
 			Description: "Drain options grace period",
 		},
 		"timeout": {

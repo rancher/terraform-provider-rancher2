@@ -32,6 +32,13 @@ et: build # run specific acceptance test eg. `make et -- t=<testname>`
 clean: # clean up test leftovers eg. `make clean -- i=<identifier>`
 	./run_tests.sh -c $(i)
 
+test-integration: build # run local integration tests eg. `make test-integration TARGET=<resource_or_path>`
+	@if [ -z "$(TARGET)" ]; then \
+		echo "[ERROR] TARGET is required. Example: make test-integration TARGET=rancher2_cluster_v2"; \
+		exit 1; \
+	fi
+	cd test && TEST_TARGET="$(TARGET)" go test -v -timeout=20m ./integration
+
 lint-workflows:
 	actionlint && \
 	cd .github/workflows/scripts && \

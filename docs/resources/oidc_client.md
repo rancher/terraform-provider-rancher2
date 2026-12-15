@@ -29,8 +29,8 @@ The following arguments are supported:
 
 - `redirect_uris` - (Required) List of allowed redirect URIs for this OIDC Client (list)
 - `description` - (Optional) A human-readable description for the OIDC Client (string)
-- `token_expiration_seconds` - (Optional/Computed) ID Token and Access Token will only be valid for this many seconds (int)
-- `refresh_token_expiration_seconds` - (Optional/Computed) How long can the refresh token be used for (int)
+- `token_expiration_seconds` - (Optional) ID Token and Access Token will only be valid for this many seconds. Must be at least 1. Default: `3600` (int)
+- `refresh_token_expiration_seconds` - (Optional) How long can the refresh token be used for. Must be at least 1. Default: `86400` (int)
 - `annotations` - (Optional/Computed) Annotations for OIDC Client object (map)
 - `labels` - (Optional/Computed) Labels for OIDC Client object (map)
 
