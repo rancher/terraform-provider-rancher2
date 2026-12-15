@@ -1032,20 +1032,21 @@ EOF
 
 The following arguments are supported:
 
-* `name` - (Required, forceNew, string) The name of the cluster.
-* `fleet_namespace` - (Optional, ForceNew, string, default: fleet-default) Fleet namespace is the namespace where the cluster is to create in the local cluster. It is recommended to leave it as the default value. 
-* `kubernetes_version` - (Required, string) The RKE2 or K3s version for the cluster.
-* `agent_env_vars` - (Optional, list) Agent env vars is a list of additional environment variables to be appended to the `cattle-cluster-agent` and `fleet-agent` deployment, and the plan for the [system upgrade controller](https://github.com/rancher/system-upgrade-controller) to upgrade nodes.
-* `cluster_agent_deployment_customization` - (Optional, list) Cluster agent deployment customization specifies the additional tolerations, new affinity rules, and new resource requirements on the `cattle-cluster-agent` deployment. This argument is available in Rancher v2.7.5 and above.
-* `fleet_agent_deployment_customization` - (Optional, list) Fleet agent deployment customization specifies the additional tolerations, new affinity rules, and new resource requirements on the `fleet-agent` deployment. The argument is available in Rancher v2.7.5 and above.
-* `rke_config` - (Optional/computed, list, max length: 1) The RKE configuration for the cluster.
-* `local_auth_endpoint` - (Optional, list, max length: 1) Local auth endpoint configures the Authorized Cluster Endpoint (ACE) which can be used to directly access the Kubernetes API server, without requiring communication through Rancher. For more information, please refer to [Rancher Documentation](https://ranchermanager.docs.rancher.com/how-to-guides/new-user-guides/kubernetes-clusters-in-rancher-setup/register-existing-clusters#authorized-cluster-endpoint-support-for-rke2-and-k3s-clusters).
-* `cloud_credential_secret_name` - (Optional, string) Cloud credential secret name is the secret to be used when a cloud credential secret name is not specified at the machine pool level. 
-* `default_pod_security_admission_configuration_template_name` - (Optional, string) The name of the pre-defined pod security admission configuration template to be applied to the cluster. Rancher admins (or those with the right permissions) can create, manage, and edit those templates. For more information, please refer to [Rancher Documentation](https://ranchermanager.docs.rancher.com/how-to-guides/new-user-guides/authentication-permissions-and-global-configuration/psa-config-templates). The argument is available in Rancher v2.7.2 and above.
-* `default_cluster_role_for_project_members` - (Optional, string) Default cluster role for project members.
-* `enable_network_policy` - (Optional, bool, default: false) Enable k8s network policy on the cluster.
-* `annotations` - (Optional/computed, map) Annotations for the Cluster.
-* `labels` - (Optional/computed, map) Labels for the Cluster.
+- `name` - (Required, forceNew, string) The name of the cluster.
+- `fleet_namespace` - (Optional, ForceNew, string, default: fleet-default) Fleet namespace is the namespace where the cluster is to create in the local cluster. It is recommended to leave it as the default value.
+- `kubernetes_version` - (Required, string) The RKE2 or K3s version for the cluster.
+- `agent_env_vars` - (Optional, list) Agent env vars is a list of additional environment variables to be appended to the `cattle-cluster-agent` and `fleet-agent` deployment, and the plan for the [system upgrade controller](https://github.com/rancher/system-upgrade-controller) to upgrade nodes.
+- `cluster_agent_deployment_customization` - (Optional, list) Cluster agent deployment customization specifies the additional tolerations, new affinity rules, and new resource requirements on the `cattle-cluster-agent` deployment. This argument is available in Rancher v2.7.5 and above.
+- `fleet_agent_deployment_customization` - (Optional, list) Fleet agent deployment customization specifies the additional tolerations, new affinity rules, and new resource requirements on the `fleet-agent` deployment. The argument is available in Rancher v2.7.5 and above.
+- `rke_config` - (Optional/computed, list, max length: 1) The RKE configuration for the cluster.
+- `local_auth_endpoint` - (Optional, list, max length: 1) Local auth endpoint configures the Authorized Cluster Endpoint (ACE) which can be used to directly access the Kubernetes API server, without requiring communication through Rancher. For more information, please refer to [Rancher Documentation](https://ranchermanager.docs.rancher.com/how-to-guides/new-user-guides/kubernetes-clusters-in-rancher-setup/register-existing-clusters#authorized-cluster-endpoint-support-for-rke2-and-k3s-clusters).
+- `cloud_credential_secret_name` - (Optional, string) Cloud credential secret name is the secret to be used when a cloud credential secret name is not specified at the machine pool level.
+- `default_pod_security_admission_configuration_template_name` - (Optional, string) The name of the pre-defined pod security admission configuration template to be applied to the cluster. Rancher admins (or those with the right permissions) can create, manage, and edit those templates. For more information, please refer to [Rancher Documentation](https://ranchermanager.docs.rancher.com/how-to-guides/new-user-guides/authentication-permissions-and-global-configuration/psa-config-templates). The argument is available in Rancher v2.7.2 and above.
+- `default_cluster_role_for_project_members` - (Optional, string) Default cluster role for project members.
+- `enable_network_policy` - (Optional, bool, default: false) Enable k8s network policy on the cluster.
+- `annotations` - (Optional/computed, map) Annotations for the Cluster.
+- `labels` - (Optional/computed, map) Labels for the Cluster.
+- `validate_kube_config` - (Optional, bool, default: true) Contact the Kubernetes API during refresh to decide whether a stored kubeconfig is still usable. Set to `false` when Terraform cannot reach the cluster API. A stored kubeconfig is then reused while its Rancher token is enabled and unexpired, and refresh does not create a new kubeconfig token. Certificate updates in the kubeconfig are detected only when this remains `true`.
 
 ## Attributes Reference
 
