@@ -72,12 +72,7 @@ func resourceRancher2AuthConfigActiveDirectoryApply(d *schema.ResourceData, meta
 			Links:   auth.Links,
 			Actions: auth.Actions,
 		}
-		testInput := &managementClient.ActiveDirectoryTestAndApplyInput{
-			ActiveDirectoryConfig: authActiveDirectory,
-			Enabled:               authActiveDirectory.Enabled,
-			Password:              d.Get("test_password").(string),
-			Username:              d.Get("test_username").(string),
-		}
+		testInput := newActiveDirectoryTestAndApplyInput(d.Id(), authActiveDirectory, d.Get("test_username").(string), d.Get("test_password").(string))
 		err = client.APIBaseClient.Action(managementClient.ActiveDirectoryConfigType, "testAndApply", authResource, testInput, nil)
 		if err != nil {
 			return err
@@ -172,4 +167,17 @@ func resourceRancher2AuthConfigActiveDirectoryDelete(d *schema.ResourceData, met
 
 	d.SetId("")
 	return nil
+}
+
+// newActiveDirectoryTestAndApplyInput builds the testAndApply payload.
+// ConfigName must be set so Rancher applies the settings to the named
+// AuthConfig instead of the default one.
+func newActiveDirectoryTestAndApplyInput(configName string, config *managementClient.ActiveDirectoryConfig, username, password string) *managementClient.ActiveDirectoryTestAndApplyInput {
+	return &managementClient.ActiveDirectoryTestAndApplyInput{
+		ConfigName:            configName,
+		ActiveDirectoryConfig: config,
+		Enabled:               config.Enabled,
+		Username:              username,
+		Password:              password,
+	}
 }
