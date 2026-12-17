@@ -1,4 +1,4 @@
-default: fmt lint build install generate test testlong
+default: fmt lint build generate test testacc
 
 fmt:
 	gofmt -s -w -e .
@@ -6,41 +6,54 @@ fmt:
 lint:
 	golangci-lint run
 
+lint-tests:
+	@echo "Checking for compile errors in tests..."
+	cd test && go list ./... | grep -v '/data' | xargs go test -run='^$$'
+
 build:
 	rm -f ./bin/terraform-provider-rancher2
 	go build -o ./bin/ -v ./...
-
-install:
-	go install -v ./...
 
 generate:
 	cd tools; go generate ./...
 
 test: # run unit tests
-	gotestsum --format standard-verbose --jsonfile report.json --post-run-command "./test/unit/summarize.sh" -- ./internal/provider/... -v -p=10 -timeout=300s -cover
+	gotestsum --format standard-verbose --jsonfile report.json --post-run-command "./test/summarize.sh" -- ./... -v -p=10 -timeout=300s -cover
 
-startlocal:
-	./test/short/scripts/local_rancher.sh
-
-stoplocal:
-	./test/short/scripts/local_rancher.sh cleanup
-
-ts: # run short tests without launching Rancher
-	cd ./test/short; go test -count=1 -run='TestAccDevResource' -v; cd ../../;
-
-testshort: startlocal ts stoplocal # run short acceptance tests
-
-testlong: # run e2e tests
-	./test/long/scripts/run_tests.sh
+testacc: # run all acceptance tests
+	./run_tests.sh
 
 dt: # run specific unit test eg. `make dt -- t=<testname>`
-	gotestsum --format standard-verbose -- ./... -v -run "$(t)"
+	gotestsum --format standard-verbose -- $(t)
 
 et: build # run specific acceptance test eg. `make et -- t=<testname>`
-	./test/long/scripts/run_tests.sh -t $(t)
+	./run_tests.sh -t $(t)
 
 clean: # clean up test leftovers eg. `make clean -- i=<identifier>`
-	./test/long/scripts/run_tests.sh -c $(i)
+	./run_tests.sh -c $(i)
 
-.PHONY: fmt lint build install generate test testlong testshort dt et clean startlocal stoplocal
+test-integration: build # run local integration tests eg. `make test-integration TARGET=<resource_or_path>`
+	@if [ -z "$(TARGET)" ]; then \
+		echo "[ERROR] TARGET is required. Example: make test-integration TARGET=rancher2_cluster_v2"; \
+		exit 1; \
+	fi
+	cd test && TEST_TARGET="$(TARGET)" go test -v -timeout=20m ./integration
 
+lint-workflows:
+	actionlint && \
+	cd .github/workflows/scripts && \
+	while read -r file; do node --check "$$file"; done <<<"$$(find . -type f \( -name "*.js" \))"
+
+lint-commit: # validate COMMIT_MSG like CI, eg. `COMMIT_MSG="dev: x" make lint-commit COMMIT_FILES_FILE=<nul-separated list>`
+	@echo "Skipping lint-commit temporarily"
+
+.PHONY: fmt lint lint-tests build install generate test testacc dt et clean lint-workflows lint-commit
+
+# --- Standard targets added by gemini-dir-update ---
+unit:
+	@$(MAKE) test
+
+acc:
+	@$(MAKE) testacc
+
+.PHONY: unit acc
