@@ -1,0 +1,7 @@
+{
+  "name": "the .gemini agent platform",
+  "regenerate": "npm run productmap",
+  "matrix": "MATRIX.md",
+  "tests": { "include": ["features/steps/**/*.js"] },
+  "features": { "include": ["features/**/*.feature"] }
+}

@@ -1,0 +1,79 @@
+[project]
+name = "review"
+version = "0.1.0"
+description = "Bounded, token-efficient local review and fix orchestrator"
+readme = "README.md"
+authors = [
+    { email = "matt.trachier@suse.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "google-genai>=3.9.0",
+    "pydantic>=2.14.4",
+]
+
+[project.scripts]
+review = "review.cli:main"
+model-reliability = "review.reliability:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = [
+    "--strict-markers",
+    "--cov=review",
+    "--cov-report=term-missing",
+    "--cov-fail-under=95",
+]
+markers = [
+    "live: calls real model backends; runs only when ORCH_LIVE=1",
+    "reliability: records whether agent models answer; runs only in the local dev shell",
+]
+
+[tool.coverage.run]
+branch = true
+omit = ["*/review/__main__.py"]
+
+[tool.coverage.report]
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "S"]
+ignore = [
+    "PLR0911", # validation functions return early, one reason per check
+    "PLR0913", # explicit keyword arguments are clearer than option objects here
+    "PLR0917", # constructors take their collaborators explicitly
+    "PLR2004", # small literal thresholds are part of the documented policy
+    "S603",    # subprocess calls use argument lists, never a shell
+    "S607",    # git, go and node are resolved from PATH on purpose (nix shell)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "PLR0915", "S108"]
+
+[tool.pyright]
+include = ["src", "tests"]
+extraPaths = ["tests"]
+pythonVersion = "3.13"
+# strict for the tool itself; tests use literal JSON-like fixtures, so standard mode there
+typeCheckingMode = "standard"
+strict = ["src"]
+venvPath = "."
+venv = ".venv"
