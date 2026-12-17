@@ -1,0 +1,7 @@
+# Local Python environment and caches (also excluded from the .gemini sync)
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
