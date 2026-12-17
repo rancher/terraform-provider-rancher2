@@ -3,8 +3,7 @@ bin/
 build/
 dist/
 */*.swp
-test/long/data
-test/short/data
+test/data
 .terraform/terraformrc
 .terraform.lock.hcl
 */.terraform.lock.hcl
@@ -20,6 +19,11 @@ tf-*
 *.tgz
 terraform-provider-rancher2
 node_modules
-terraformrc
-rebase.sh
-.DS_Store
+.vscode
+.nix-script.sh
+*.log
+.DS_store
+plans
+.github-tools
+.gemini/tmp
+!.gemini/.env
