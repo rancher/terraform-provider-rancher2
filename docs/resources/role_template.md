@@ -54,7 +54,7 @@ The following arguments are supported:
 - `hidden` - (Optional) Hidden role template. Default `false` (bool)
 - `locked` - (Optional) Locked role template. Default `false` (bool)
 - `role_template_ids` - (Optional/Computed) Inherit role template IDs (list)
-- `rules` - (Optional/Computed) Role template policy rules (list)
+- `rules` - (Optional) Role template policy rules (list). Removing every `rules` block clears the rules
 - `annotations` - (Optional/Computed) Annotations for role template object (map)
 - `labels` - (Optional/Computed) Labels for role template object (map)
 
