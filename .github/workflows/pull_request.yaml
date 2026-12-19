@@ -4,7 +4,8 @@ name: Pull Request
 # PRs into main are tested by the workflow on main; this file never runs for them.
 #
 # Auto-merge: the "Merge Gate" job passes only when every CI job passed, the PR was opened by
-# the rewrite's owner, and Copilot reviewed the head commit without leaving any comments.
+# the rewrite's owner, Copilot reviewed the head commit, every thread Copilot started is
+# resolved, and every Copilot review summary that raised findings is hidden as resolved.
 # A main-rewrite ruleset requires "Merge Gate" and asks Copilot to review every push, so a PR
 # with native auto-merge enabled (gh pr merge --auto --squash) merges once the gate passes.
 # Nothing here has write access: fork PRs get a read-only token and no secrets.
@@ -196,41 +197,65 @@ jobs:
               return;
             }
 
-            const isCopilot = (user) =>
-              typeof user?.login === 'string' &&
-              user.login.toLowerCase().includes('copilot') &&
-              (user.type === 'Bot' || user.login.endsWith('[bot]'));
+            const isCopilot = (author) =>
+              author?.__typename === 'Bot' &&
+              typeof author.login === 'string' &&
+              author.login.toLowerCase().includes('copilot');
 
-            // Any Copilot comment, on any commit of the PR, means a human decides.
-            const copilotComments = async () => {
-              const comments = await github.paginate(github.rest.pulls.listReviewComments, {
-                owner, repo, pull_number: pr.number, per_page: 100,
-              });
-              return comments.filter((c) => isCopilot(c.user));
-            };
-            const headReviewed = async () => {
-              const reviews = await github.paginate(github.rest.pulls.listReviews, {
-                owner, repo, pull_number: pr.number, per_page: 100,
-              });
-              return reviews.some((r) => isCopilot(r.user) && r.commit_id === headSha);
+            // One query reads the threads and reviews together, so a review and its threads are
+            // never seen half-posted.
+            const query = `
+              query($owner: String!, $repo: String!, $number: Int!, $threads: String, $reviews: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    reviewThreads(first: 100, after: $threads) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { isResolved comments(first: 1) { nodes { url author { __typename login } } } }
+                    }
+                    reviews(first: 100, after: $reviews) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { url isMinimized commit { oid } author { __typename login } comments { totalCount } }
+                    }
+                  }
+                }
+              }`;
+            const readState = async () => {
+              const threads = [];
+              const reviews = [];
+              let cursors = { threads: null, reviews: null };
+              let more = { threads: true, reviews: true };
+              while (more.threads || more.reviews) {
+                const { repository } = await github.graphql(query, { owner, repo, number: pr.number, ...cursors });
+                const t = repository.pullRequest.reviewThreads;
+                const r = repository.pullRequest.reviews;
+                if (more.threads) { threads.push(...t.nodes); more.threads = t.pageInfo.hasNextPage; cursors.threads = t.pageInfo.endCursor; }
+                if (more.reviews) { reviews.push(...r.nodes); more.reviews = r.pageInfo.hasNextPage; cursors.reviews = r.pageInfo.endCursor; }
+              }
+              const copilotReviews = reviews.filter((r) => isCopilot(r.author));
+              return {
+                reviewedHead: copilotReviews.some((r) => r.commit?.oid === headSha),
+                // A Copilot thread is one Copilot started. Each must be answered and resolved.
+                unresolved: threads.filter((t) => !t.isResolved && isCopilot(t.comments.nodes[0]?.author)).map((t) => t.comments.nodes[0].url),
+                // Once its threads are resolved, a Copilot review that raised findings is hidden as resolved.
+                unhidden: copilotReviews.filter((r) => r.comments.totalCount > 0 && !r.isMinimized).map((r) => r.url),
+              };
             };
 
             const deadline = Date.now() + Number(process.env.WAIT_MINUTES) * 60 * 1000;
             for (;;) {
-              const comments = await copilotComments();
-              if (comments.length > 0) {
-                core.setFailed(`Copilot left ${comments.length} comment(s), so this PR will not auto-merge. Address them and have a maintainer merge it. First: ${comments[0].html_url}`);
-                return;
-              }
-              // Check the comments again after seeing the review, in case it landed between the two calls.
-              if ((await headReviewed()) && (await copilotComments()).length === 0) {
-                core.info(`Copilot reviewed ${headSha} and left no comments. The PR can merge.`);
+              const state = await readState();
+              const waitingFor = [];
+              if (!state.reviewedHead) waitingFor.push(`a Copilot review of ${headSha}`);
+              if (state.unresolved.length) waitingFor.push(`${state.unresolved.length} unresolved Copilot thread(s): ${state.unresolved.join(' ')}`);
+              if (state.unhidden.length) waitingFor.push(`${state.unhidden.length} Copilot review summary(ies) to hide as resolved: ${state.unhidden.join(' ')}`);
+              if (waitingFor.length === 0) {
+                core.info(`Copilot reviewed ${headSha}, every Copilot thread is resolved and its summaries are hidden. The PR can merge.`);
                 return;
               }
               if (Date.now() >= deadline) {
-                core.setFailed(`Copilot did not review ${headSha} within ${process.env.WAIT_MINUTES} minutes, so this PR will not auto-merge. Request a Copilot review and re-run this job, or have a maintainer merge it.`);
+                core.setFailed(`Still waiting after ${process.env.WAIT_MINUTES} minutes for: ${waitingFor.join('; ')}. Finish those and re-run this job, or have a maintainer merge the PR.`);
                 return;
               }
-              core.info(`Waiting for Copilot to review ${headSha}...`);
+              core.info(`Waiting for: ${waitingFor.join('; ')}`);
               await new Promise((resolve) => setTimeout(resolve, Number(process.env.POLL_SECONDS) * 1000));
             }
