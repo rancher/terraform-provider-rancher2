@@ -11,6 +11,28 @@ ENHANCEMENTS:
 
 BUGFIXES:
 
+## [16.0.0](https://github.com/rancher/terraform-provider-rancher2/compare/v16.0.0...v16.0.0) (2026-12-19)
+
+
+### Features
+
+* Machine Config for Harvester: CPU Pinning ([#2274](https://github.com/rancher/terraform-provider-rancher2/issues/2274)) ([#2682](https://github.com/rancher/terraform-provider-rancher2/issues/2682)) ([e953c24](https://github.com/rancher/terraform-provider-rancher2/commit/e953c24b4dd82e88f582b03cf81f2cee18ecb51c))
+
+
+### Bug Fixes
+
+* anchor last release sha to branch creation point ([#2680](https://github.com/rancher/terraform-provider-rancher2/issues/2680)) ([#2681](https://github.com/rancher/terraform-provider-rancher2/issues/2681)) ([a113e67](https://github.com/rancher/terraform-provider-rancher2/commit/a113e67ceed4111300e64ea48d5f104789a12789))
+* clarify CLIConfig documentation comment in provider ([#2694](https://github.com/rancher/terraform-provider-rancher2/issues/2694)) ([#2697](https://github.com/rancher/terraform-provider-rancher2/issues/2697)) ([9012a85](https://github.com/rancher/terraform-provider-rancher2/commit/9012a8594a3180238c70e2823a4282c11435cb28))
+* clarify Provider implementation comment in provider.go ([#2708](https://github.com/rancher/terraform-provider-rancher2/issues/2708)) ([#2709](https://github.com/rancher/terraform-provider-rancher2/issues/2709)) ([4533abc](https://github.com/rancher/terraform-provider-rancher2/commit/4533abc5da225f74df0223aaaabb6bb3b8cbf902))
+* Default OIDC client token expirations ([#2424](https://github.com/rancher/terraform-provider-rancher2/issues/2424)) ([#2748](https://github.com/rancher/terraform-provider-rancher2/issues/2748)) ([9a1f6be](https://github.com/rancher/terraform-provider-rancher2/commit/9a1f6be4168af839d61540ec1c40242bec52ace7))
+* don't validate redirect_uris on destroy ([#2757](https://github.com/rancher/terraform-provider-rancher2/issues/2757)) ([#2765](https://github.com/rancher/terraform-provider-rancher2/issues/2765)) ([3b69b7f](https://github.com/rancher/terraform-provider-rancher2/commit/3b69b7f1fab18885d2c0a35e8d075edc3b745483))
+* Fix OIDCClient import for missing IDs ([#2423](https://github.com/rancher/terraform-provider-rancher2/issues/2423)) ([#2687](https://github.com/rancher/terraform-provider-rancher2/issues/2687)) ([e401112](https://github.com/rancher/terraform-provider-rancher2/commit/e401112d8b77db99a5d28d40f2567a7356ed3f3a))
+* keep machine_config kind and name unknown until apply ([#2434](https://github.com/rancher/terraform-provider-rancher2/issues/2434)) ([#2752](https://github.com/rancher/terraform-provider-rancher2/issues/2752)) ([f99f66b](https://github.com/rancher/terraform-provider-rancher2/commit/f99f66baef181964369ce8722fc06a152e7d56e8))
+* reuse a valid kubeconfig during cluster refresh ([#2558](https://github.com/rancher/terraform-provider-rancher2/issues/2558)) ([#2760](https://github.com/rancher/terraform-provider-rancher2/issues/2760)) ([246b1fa](https://github.com/rancher/terraform-provider-rancher2/commit/246b1fafab5b22bd8b2b1074c2c44a0e7b4a5b02))
+* set ConfigName on LDAP testAndApply inputs ([#2754](https://github.com/rancher/terraform-provider-rancher2/issues/2754)) ([#2756](https://github.com/rancher/terraform-provider-rancher2/issues/2756)) ([ed435bb](https://github.com/rancher/terraform-provider-rancher2/commit/ed435bbb38a5b3cd804aa818569bb215bdcb40e6))
+* update AuthConfig after creating it ([#2753](https://github.com/rancher/terraform-provider-rancher2/issues/2753)) ([#2761](https://github.com/rancher/terraform-provider-rancher2/issues/2761)) ([2ce1d42](https://github.com/rancher/terraform-provider-rancher2/commit/2ce1d426d15d0a37603cdb14b7fb183e92e8dd16))
+* Update URL validation to allow private URIs ([#2425](https://github.com/rancher/terraform-provider-rancher2/issues/2425)) ([#2729](https://github.com/rancher/terraform-provider-rancher2/issues/2729)) ([9a95617](https://github.com/rancher/terraform-provider-rancher2/commit/9a9561724de01c9c9f5f77d8f679e8c6a6773016))
+
 ## v4.0.0 (February 5, 2024)
 
 FEATURES:
