@@ -1,6 +1,7 @@
 package rancher2
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -40,8 +41,28 @@ func resourceRancher2OIDCClient() *schema.Resource {
 			Delete: schema.DefaultTimeout(10 * time.Minute),
 		},
 
+		// redirect_uris is validated when changed rather than with a
+		// ValidateFunc, because config validation and the refresh plan run
+		// on destroy and must not block deleting legacy clients.
+		CustomizeDiff: validateRedirectURIsDiff,
+
 		Schema: oidcClientFields(),
 	}
+}
+
+func validateRedirectURIsDiff(d *schema.ResourceDiff, _ any) error {
+	// Only validate values being set. Unchanged values may predate the
+	// validation, and must not block refresh or destroy plans.
+	if !d.HasChange("redirect_uris") || !d.NewValueKnown("redirect_uris") {
+		return nil
+	}
+	uris, _ := d.Get("redirect_uris").([]any)
+	var errs []error
+	for i, uri := range uris {
+		_, e := validateRedirectURI(uri, fmt.Sprintf("redirect_uris.%d", i))
+		errs = append(errs, e...)
+	}
+	return errors.Join(errs...)
 }
 
 func oidcClientFields() map[string]*schema.Schema {
@@ -66,8 +87,7 @@ func oidcClientFields() map[string]*schema.Schema {
 			Type:        schema.TypeList,
 			MinItems:    1,
 			Elem: &schema.Schema{
-				Type:         schema.TypeString,
-				ValidateFunc: validateRedirectURI,
+				Type: schema.TypeString,
 			},
 		},
 		"description": {
